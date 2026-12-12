@@ -1,3 +1,4 @@
+#include "Emu/RSX/D3D12/D3D12ResourceStates.h"
 #include "Emu/RSX/D3D12/D3D12UwpPresentation.h"
 #include "Emu/RSX/D3D12/D3D12FormatAlias.h"
 #include "Emu/RSX/D3D12/D3D12Readback.h"
@@ -28,7 +29,7 @@ int main(int argc, char**)
         for (UINT stencil:{0u,37u,255u})
         {
             d3d12::alias_check(allocator->Reset());
-            d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));
+            d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
             auto desc=CD3DX12_RESOURCE_DESC::Tex2D(floating?DXGI_FORMAT_R32G8X24_TYPELESS:DXGI_FORMAT_R24G8_TYPELESS,
                 7,5,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
             ComPtr<ID3D12Resource> source;
@@ -61,7 +62,7 @@ RWTexture2D<float4> target:register(u0);
                 D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=cache.root.Get();pd.CS={code->GetBufferPointer(),code->GetBufferSize()};
                 ComPtr<ID3D12PipelineState> pipeline;
                 d3d12::alias_check(device->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pipeline)));
-                d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));
+                d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
                 d3d12::alias_transition(commands.Get(),alias->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 auto* descriptors=alias->descriptors.Get();commands->SetDescriptorHeaps(1,&descriptors);
                 commands->SetComputeRootSignature(cache.root.Get());commands->SetPipelineState(pipeline.Get());

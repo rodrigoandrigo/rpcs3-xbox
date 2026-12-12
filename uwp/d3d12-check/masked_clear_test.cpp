@@ -1,3 +1,4 @@
+#include "Emu/RSX/D3D12/D3D12ResourceStates.h"
 #include "Emu/RSX/D3D12/D3D12MaskedClear.h"
 #include "Emu/RSX/D3D12/D3D12UwpPresentation.h"
 #include "Emu/RSX/D3D12/D3D12Readback.h"
@@ -19,7 +20,7 @@ int main(int argc, char**)
         const auto reset=[&]
         {
             winrt::check_hresult(allocator->Reset());
-            winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));
+            winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
         };
         const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
         const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1};
