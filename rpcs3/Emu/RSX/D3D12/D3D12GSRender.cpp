@@ -3,6 +3,7 @@
 #include "stdafx_d3d12.h"
 #include "D3D12DisplayTransfer.h"
 #include "D3D12RuntimeStatus.h"
+extern atomic_t<bool> g_user_asked_for_screenshot;
 #include "D3D12Readback.h"
 #include "D3D12GSRender.h"
 #include "D3D12MSAA.h"
@@ -30,6 +31,7 @@
 #include "D3D12PipelineLibrary.h"
 #include "D3D12ShaderCache.h"
 #include "D3D12DRED.h"
+#include "D3D12Failure.h"
 #include "D3D12MotionShader.h"
 #include "D3D12MotionPipeline.h"
 #include "D3D12TemporalAA.h"
@@ -219,7 +221,10 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 		if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) debug->EnableDebugLayer();
 		else rsx_log.warning("D3D12 debug layer is unavailable");
 	}
+	d3d12::diagnostics::reset();
+	d3d12::diagnostics::setup(nullptr); // DRED settings must precede device creation.
 	std::tie(m_device, m_command_queue) = d3d12::create_uwp_device();
+	d3d12::diagnostics::bind_device(m_device.Get());
 	g_d3d12_device = m_device.Get();
     d3d12::runtime::begin_session();
     ComPtr<IDXGIFactory4> profile_factory;
@@ -251,10 +256,10 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 
 	ComPtr<ID3DBlob> root_signature_blob = get_shared_root_signature_blob();
 
-	m_device->CreateRootSignature(0,
+	CHECK_HRESULT(m_device->CreateRootSignature(0,
 		root_signature_blob->GetBufferPointer(),
 		root_signature_blob->GetBufferSize(),
-		IID_PPV_ARGS(m_shared_root_signature.GetAddressOf()));
+		IID_PPV_ARGS(m_shared_root_signature.GetAddressOf())));
 
 	// Transplanted ps3recomp subsystems, bound right after the root signature
 	// they all key against (rsx_d3d12_backend's pso_lib_init takes the same
@@ -271,8 +276,7 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 #endif
     );
 	d3d12::shader_cache::warm_readahead();
-	d3d12::diagnostics::reset();
-	d3d12::diagnostics::setup(m_device.Get());
+
 
 	m_per_frame_storage[0].init(m_device.Get());
     m_per_frame_storage[0].submission_epoch=&m_submission_epoch;
@@ -316,6 +320,7 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 
 D3D12GSRender::~D3D12GSRender()
 {
+    d3d12::diagnostics::unbind_device(m_device.Get());
     try {d3d12::finish_uwp_frames(m_device.Get(), m_command_queue.Get());} catch (...) {}
 	if (!m_device)
 	{
@@ -472,6 +477,9 @@ void D3D12GSRender::reclaim_batch_capacity()
 
 void D3D12GSRender::emit_draw()
 {
+    d3d12::runtime::operation drawing(d3d12::runtime::stage::draw);
+    CHECK_HRESULT(m_device->GetDeviceRemovedReason());
+    d3d12::runtime::last_operation="prepare_render_targets";
 	// Recorded objects own pending GPU uses independently of cache membership.
 	m_texture_cache.trim_to_budget();
 	reclaim_batch_capacity();
@@ -480,7 +488,7 @@ void D3D12GSRender::emit_draw()
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
 	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
 
-    d3d12::runtime::operation drawing(d3d12::runtime::stage::draw);
+    d3d12::runtime::last_operation="load_program";
 	std::chrono::time_point<steady_clock> program_load_start = steady_clock::now();
 	load_program();
 	std::chrono::time_point<steady_clock> program_load_end = steady_clock::now();
@@ -1244,6 +1252,20 @@ void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32
 
 bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
 {
+    // The UWP host redraws its own menu over the last delivered frame. Native
+    // overlay refreshes may interrupt guest command recording, including inside
+    // a render pass. They must never close/submit or rotate guest command storage.
+    if (!info.emu_flip)
+    {
+        ++d3d12::runtime::native_ui_refreshes;
+        return false;
+    }
+
+    if (Emu.IsPaused())
+    {
+        ++d3d12::runtime::paused_present_skips;
+        return false; // Retain guest commands until resume; host keeps the completed image.
+    }
     if (info.skip_frame)
     {
         if(m_scene_start_time>0||get_current_resource_storage().segments.pending())m_temporal_prefix_tainted=true;
@@ -1434,6 +1456,11 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     if (bound)
         commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(original_source,
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET)));
+    d3d12::runtime::command_frame=m_frame_index;
+    d3d12::runtime::command_descriptors=storage.descriptors_heap_index;
+    d3d12::runtime::command_samplers=storage.current_sampler_index;
+    d3d12::runtime::command_segments=static_cast<unsigned>(storage.segments.pending());
+    d3d12::runtime::attempted_width=width;d3d12::runtime::attempted_height=height;
     CHECK_HRESULT(commands->Close());
     {d3d12::runtime::operation submitting(d3d12::runtime::stage::submit);storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);}
     // Script-only same-frame comparison. Copy after submitting the producer so
@@ -1516,7 +1543,12 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     {
         d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame](d3d12::cpu_frame&& frame)
         {
-            if (host->can_consume_frame()) host->present_frame(std::move(frame.pixels), frame.width*4, frame.width, frame.height, true);
+            if (host->can_consume_frame())
+            {
+                if (g_user_asked_for_screenshot.exchange(false))
+                    host->take_screenshot(std::vector<u8>(frame.pixels),frame.width,frame.height,true);
+                host->present_frame(std::move(frame.pixels), frame.width*4, frame.width, frame.height, true);
+            }
         });
     }
     if (profile_frames % 120 == 0) rsx_log.notice("D3D12 readback CPU us: %lld", std::chrono::duration_cast<std::chrono::microseconds>(steady_clock::now()-profile_readback_start).count());

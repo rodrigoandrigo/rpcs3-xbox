@@ -3,6 +3,7 @@
 #include "stdafx_d3d12.h"
 #include "D3D12PipelineLibrary.h"
 #include "D3D12ShaderCache.h"
+#include "util/sysinfo.hpp"
 #include "Utilities/File.h"
 #include <util/logs.hpp>
 #include <windows.h>
@@ -605,6 +606,10 @@ namespace d3d12::pso
 		if (s.device)
 			shutdown(); // re-initialization (another renderer boot in this process)
 
+        const bool xbox=utils::get_cpu_brand().find("Xbox")!=std::string::npos;
+        single_cache=runtime::allow_driver_cache(xbox,single_cache);
+        enabled=runtime::allow_driver_cache(xbox,enabled);
+        if(xbox)rsx_log.notice("D3D12 Xbox compatibility: opaque driver PSO caches disabled; shader/LLVM caches retained");
         s.single_cache=single_cache;s.single_root=single_cache?root_signature:nullptr;
         if(single_cache)s.root_hash=fnv64(serialized_root_signature,size);
         // Some Xbox UWP drivers lose the device even on an empty library

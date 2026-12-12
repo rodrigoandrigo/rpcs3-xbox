@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <iomanip>
 namespace d3d12::runtime
 {
 inline std::uint64_t now_ms(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -13,19 +14,35 @@ inline constexpr const char* names[]{"shader_compile","pipeline_create","draw","
 struct counter {std::atomic<std::uint64_t> started{},completed{},active{},oldest{},maximum_ms{};};
 inline std::array<counter,5> operations;
 inline std::atomic<bool> initialized{};
+inline std::atomic<std::uint64_t> native_ui_refreshes{},paused_present_skips{};
+inline std::atomic<unsigned> command_frame{},command_descriptors{},command_samplers{},command_segments{},attempted_width{},attempted_height{};
 inline std::atomic<int> pso_cache_support{-1};
 inline std::atomic<std::uint64_t> presented{},last_presented{};
 inline std::atomic<std::uint64_t> produced{},received{},shown{},rejected{},last_produced{},last_received{},last_shown{},shader_hits{},shader_misses{},pso_hits{},pso_misses{};
 inline std::atomic<unsigned> guest_width{},guest_height{},output_width{},output_height{},received_width{},received_height{},last_error{};
+inline std::atomic<unsigned> native_removed_reason{},host_removed_reason{};
+inline std::atomic<const char*> failure_source{"none"},last_operation{"idle"};
+inline std::atomic<std::uint64_t> failure_at_ms{};
+inline constexpr bool allow_driver_cache(bool xbox, bool requested) { return requested && !xbox; }
+inline std::atomic<void(*)()> failure_writer{};
+inline std::atomic<unsigned(*)(const char*)> native_probe{};
+inline void failure(unsigned hr,unsigned native_reason,unsigned host_reason,const char* source)
+{
+ std::uint64_t expected=0;
+ if(!failure_at_ms.compare_exchange_strong(expected,now_ms()))return; // Keep the first failure.
+ last_error=hr;native_removed_reason=native_reason;host_removed_reason=host_reason;
+ failure_source=source;
+ if(auto writer=failure_writer.load())writer();
+}
 class operation
 {
  counter& c;std::uint64_t start=now_ms();
 public:
- explicit operation(stage s):c(operations[unsigned(s)]) {++c.started;if(c.active.fetch_add(1)==0)c.oldest=start;}
+ explicit operation(stage s):c(operations[unsigned(s)]) {last_operation=names[unsigned(s)];++c.started;if(c.active.fetch_add(1)==0)c.oldest=start;}
  ~operation(){const auto elapsed=now_ms()-start;auto old=c.maximum_ms.load();while(old<elapsed&&!c.maximum_ms.compare_exchange_weak(old,elapsed)){};++c.completed;--c.active;}
  operation(const operation&)=delete;
 };
-inline void begin_session(){initialized=true;produced=0;received=0;shown=0;presented=0;rejected=0;last_error=0;guest_width=0;output_width=0;}
+inline void begin_session(){initialized=true;produced=0;received=0;shown=0;presented=0;rejected=0;last_error=0;guest_width=0;guest_height=0;output_width=0;output_height=0;received_width=0;received_height=0;native_removed_reason=0;host_removed_reason=0;failure_at_ms=0;failure_source="none";last_operation="idle";}
 inline void published(unsigned gw,unsigned gh,unsigned ow,unsigned oh){guest_width=gw;guest_height=gh;output_width=ow;output_height=oh;++produced;last_produced=now_ms();}
 inline void delivered(unsigned w,unsigned h){received_width=w;received_height=h;++received;last_received=now_ms();}
 inline const char* diagnosis()
@@ -46,6 +63,11 @@ inline const char* diagnosis()
 inline std::string json()
 {
  std::ostringstream o;o<<"{\"pso_cache_support\":"<<pso_cache_support<<",\"diagnosis\":\""<<diagnosis()<<"\",\"produced\":"<<produced<<",\"received\":"<<received<<",\"shown\":"<<shown<<",\"presented\":"<<presented<<",\"rejected\":"<<rejected<<",\"guest_width\":"<<guest_width<<",\"guest_height\":"<<guest_height<<",\"output_width\":"<<output_width<<",\"output_height\":"<<output_height<<",\"received_width\":"<<received_width<<",\"received_height\":"<<received_height<<",\"last_hresult\":"<<last_error<<",\"shader_hits\":"<<shader_hits<<",\"shader_misses\":"<<shader_misses<<",\"pso_hits\":"<<pso_hits<<",\"pso_misses\":"<<pso_misses<<",\"operations\":{";
- for(unsigned i=0;i<5;++i){auto& c=operations[i];if(i)o<<',';o<<'"'<<names[i]<<"\":{\"started\":"<<c.started<<",\"completed\":"<<c.completed<<",\"active\":"<<c.active<<",\"active_ms\":"<<(c.active?now_ms()-c.oldest:0)<<",\"maximum_ms\":"<<c.maximum_ms<<'}';}o<<"}}";return o.str();
+ for(unsigned i=0;i<5;++i){auto& c=operations[i];if(i)o<<',';o<<'"'<<names[i]<<"\":{\"started\":"<<c.started<<",\"completed\":"<<c.completed<<",\"active\":"<<c.active<<",\"active_ms\":"<<(c.active?now_ms()-c.oldest:0)<<",\"maximum_ms\":"<<c.maximum_ms<<'}';}
+ o<<"},\"native_ui_refreshes\":"<<native_ui_refreshes<<",\"paused_present_skips\":"<<paused_present_skips<<",\"command_frame\":"<<command_frame<<",\"command_descriptors\":"<<command_descriptors<<",\"command_samplers\":"<<command_samplers<<",\"command_segments\":"<<command_segments<<",\"attempted_width\":"<<attempted_width<<",\"attempted_height\":"<<attempted_height<<",\"native_removed_reason\":"<<native_removed_reason<<",\"host_removed_reason\":"<<host_removed_reason<<",\"failure_at_ms\":"<<failure_at_ms<<",\"failure_source\":"<<std::quoted(failure_source.load())<<",\"last_operation\":"<<std::quoted(last_operation.load())<<'}';return o.str();
+}
+inline std::string report(const std::string& title,unsigned ppu_done,unsigned ppu_total,unsigned emu_state=0,bool paused=false)
+{
+ std::ostringstream o;o<<"{\"schema\":2,\"title_id\":"<<std::quoted(title)<<",\"ppu_done\":"<<ppu_done<<",\"ppu_total\":"<<ppu_total<<",\"emulation_state\":"<<emu_state<<",\"emulation_paused\":"<<(paused?"true":"false")<<",\"graphics\":"<<json()<<'}';return o.str();
 }
 }
