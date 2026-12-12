@@ -13,7 +13,43 @@ DWORD diagnostic_pipeline_library_check()
         d3d12::pso::flush();
         d3d12::pso::shutdown();
 
+        {
+            d3d12::command_trace trace(false);trace.reset();
+            auto rejects=[&](auto action){bool rejected=false;try{action();}catch(const std::runtime_error&){rejected=true;}ensure(rejected);};
+            rejects([&]{trace.draw(false,3,23,20);});
+            for(unsigned i=0;i<8;++i)trace.root(i,256+i*256);
+            rejects([&]{trace.draw(true,3,23,20);});
+            rejects([&]{trace.index(257,12);});
+            trace.index(256,12);trace.draw(true,3,23,20);
+            rejects([&]{trace.draw(true,3,50001,20);});
+            trace.reset();rejects([&]{trace.draw(true,3,23,20);});
+            fs::write_file(g_local_dir+"command-trace-regression.json",fs::rewrite,trace.json());
+            sys_log.success("COMMAND_RECORDING_VALIDATION_PASS: missing roots/index, misalignment and descriptor overflow rejected; complete draw accepted");
+        }
+        ComPtr<ID3D12Debug> validation;
+        const bool validation_available=SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&validation)));
+        if(validation_available)validation->EnableDebugLayer();
         auto [device,queue]=d3d12::create_uwp_device();
+        {
+            resource_storage storage;storage.init(device.Get());storage.reset();
+            for(unsigned n=0;n<32;++n)
+            {
+                auto* previous=storage.command_list.Get();
+                storage.close("regression_async_flush");storage.execute(queue.Get());storage.set_new_command_list();
+                ensure(storage.command_list.Get()!=previous);
+                ensure(storage.retired_command_lists.size()==n+1);
+            }
+            storage.close("regression_retire");storage.execute(queue.Get());
+            ComPtr<ID3D12Fence> completed;
+            CHECK_HRESULT(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&completed)));
+            HANDLE done=CreateEventEx(nullptr,nullptr,0,EVENT_ALL_ACCESS);ensure(done);
+            CHECK_HRESULT(queue->Signal(completed.Get(),1));CHECK_HRESULT(completed->SetEventOnCompletion(1,done));
+            ensure(WaitForSingleObjectEx(done,30000,FALSE)==WAIT_OBJECT_0);CloseHandle(done);storage.reset();
+            ensure(storage.retired_command_lists.empty());
+            storage.close("regression_final");storage.release();
+            sys_log.success("COMMAND_LIST_OWNERSHIP_PASS: 32 distinct queued lists; fenced retirement and allocator reset");
+        }
+#include "uwp_texture_state_check.inc"
         D3D12_ROOT_SIGNATURE_DESC rd{};
         ComPtr<ID3DBlob> serialized,errors,vs,ps;
         CHECK_HRESULT(D3D12SerializeRootSignature(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,&errors));
@@ -33,6 +69,7 @@ float4 ps():SV_Target0 {return float4(.25,.5,.75,1);}
         pd.DepthStencilState=CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.StencilEnable=FALSE;
         pd.SampleMask=UINT_MAX;pd.SampleDesc.Count=1;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+#include "uwp_recording_check.inc"
         // A disabled module must still create real native graphics pipelines.
         for (unsigned session=0;session<2;++session)
         {
@@ -70,6 +107,21 @@ float4 ps():SV_Target0 {return float4(.25,.5,.75,1);}
         d3d12::runtime::failure(0x80004005,0,0,"later_error");
         ensure(d3d12::runtime::last_error==0x887a0005);
         ensure(std::string(d3d12::runtime::failure_source.load())=="injected_device_loss");
+        const auto first_snapshot=fs::file(g_local_dir+"diagnostics/latest.json").to_string();
+        const auto latest_path=winrt::to_hstring(g_local_dir+"diagnostics/latest.json");
+        HANDLE exported=CreateFile2(latest_path.c_str(),GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,nullptr);
+        ensure(exported!=INVALID_HANDLE_VALUE);
+        save_graphics_diagnostic(); // Simulate an exporter that denies replacement.
+        ensure(fs::file(g_local_dir+"diagnostics/latest.json").to_string()==first_snapshot);
+        CloseHandle(exported);
+        save_graphics_diagnostic(); // The next write must repair both aliases.
+        const auto refreshed=fs::file(g_local_dir+"diagnostics/latest.json").to_string();
+        ensure(refreshed!=first_snapshot);
+        ensure(fs::file(g_local_dir+"diagnostics/last-failure.json").to_string()==refreshed);
+        const auto session_file=g_local_dir+fmt::format("diagnostics/session-%llu.json",d3d12::runtime::session_id.load());
+        ensure(fs::file(session_file).to_string()==refreshed);
+        fs::write_file(g_local_dir+"snapshot-regression.json",fs::rewrite,refreshed);
+        sys_log.success("DIAGNOSTIC_REFRESH_PASS: latest, failure and session snapshots verified; monotonic sequence");
         sys_log.success("DEVICE_FAILURE_REPORT_PASS: immediate atomic JSON snapshot; first failure retained; Xbox opaque PSO cache blocked");
         d3d12::runtime::begin_session();
         sys_log.success("RUNTIME_DIAGNOSTIC_PASS: shader/PSO waits, first flip, GPU readback and host delivery distinguished");

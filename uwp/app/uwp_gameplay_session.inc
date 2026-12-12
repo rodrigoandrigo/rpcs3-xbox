@@ -180,7 +180,8 @@ DWORD diagnostic_gameplay_session()
     auto menu_actions=diagnostic_menu_actions();
     usz menu_index=0;
     u64 menu_delay=0;
-    u64 next_control_poll=0;
+    u64 next_control_poll=0,next_graphics_report=0;
+    if(!menu_actions.empty())fs::write_file(g_local_dir+"menu-timeline.csv",fs::rewrite,std::string("action,begin_ms,end_ms\n"));
     while ((run_start ? GetTickCount64() - run_start.load() < duration+menu_delay
                       : GetTickCount64() - boot_start < startup_duration) && g_state != shell_state::failed)
     {
@@ -191,7 +192,8 @@ DWORD diagnostic_gameplay_session()
             if (fs::is_file(g_local_dir+"stop.request")) break;
         }
         run_main_thread_queue();
-        while(run_start && menu_index<menu_actions.size() && now-run_start.load()>=menu_actions[menu_index].at_ms+menu_delay)
+        if(now>=next_graphics_report){save_graphics_diagnostic();next_graphics_report=now+5000;}
+        while(run_start && menu_index<menu_actions.size() && GetTickCount64()>=run_start.load() && GetTickCount64()-run_start.load()>=menu_actions[menu_index].at_ms+menu_delay)
         {
             const auto action_start=GetTickCount64();
             try {diagnostic_menu_action_run(menu_actions[menu_index++].name);}
@@ -201,13 +203,17 @@ DWORD diagnostic_gameplay_session()
                 fs::write_file(g_local_dir+"failure.txt",fs::rewrite,std::string(error.what()));
                 g_state=shell_state::failed;break;
             }
-            const auto elapsed=GetTickCount64()-action_start;
+            const auto action_end=GetTickCount64();
+            fs::file timeline(g_local_dir+"menu-timeline.csv",fs::write+fs::append+fs::create);
+            timeline.write(fmt::format("%s,%llu,%llu\n",menu_actions[menu_index-1].name,action_start-boot_start,action_end-boot_start));
+            const auto elapsed=action_end-action_start;
             if(elapsed>250)menu_delay+=elapsed;
         }
         Sleep(10);
     }
     sampling = false;
     sampler.join();
+    save_graphics_diagnostic();
     std::fflush(nullptr);
     logs::listener::sync_all();
     const bool failed = g_state == shell_state::failed;

@@ -410,3 +410,138 @@ It checks loading bars at 0/50/100, overlay visibility, live metrics, relocation
 graphs, pause/resume and frame delivery using PNG captures and menu events.
 The test uses a private desktop and virtual pad; it installs no package.
 Windows validation does not establish Xbox hardware validation.
+
+
+### Command-list retirement and diagnostic freshness (0.1.35.39)
+
+Intermediate asynchronous submissions retain their command-list identity until
+GPU completion. Recording continues in a distinct list using the same allocator;
+completed synchronous readbacks can reset their list. The storage fence retires
+old lists before allocator reset, and capacity reclamation bounds the retained
+list count. Guest-label, semaphore, capacity and presentation closes record a
+specific context, submission generation and descriptor/list counts on failure.
+This addresses a lifetime hazard; the supplied Xbox Close failure was not
+reproduced by the Windows debug-layer baseline, so Xbox confirmation is required.
+
+Diagnostic reports include session IDs, sequence numbers and write time. A new
+session publishes immediately and resets counters. Reports are flushed before
+atomic replacement and read back for verification. Sharing/replacement failures
+are logged and retried; the next periodic failed-session snapshot refreshes both
+latest and last-failure. Session-specific snapshots identify the current launch
+when an exporter retains an old alias. No partially written JSON replaces a
+published report.
+
+`native_pso_library.py` now checks 32 separately owned queued command lists,
+fenced retirement, JSON refresh while an exporter denies replacement, recovery
+after that handle closes, and session rollover. These are Windows component
+regressions, separate from gameplay and Xbox hardware validation.
+
+
+### Recording validation and draw-state restoration (0.1.35.40)
+
+Guest draw preparation initializes and copies all 16 fragment and four vertex
+texture/sampler entries, using dimension-appropriate null bindings for unused
+slots. All eight root parameters are set for each draw. This also satisfies the
+stricter descriptor initialization rules documented for resource-binding tiers:
+https://learn.microsoft.com/en-us/windows/win32/direct3d12/hardware-support
+
+CPU constant reads/uploads precede root-state binding. Indexed draws restore the
+index view after texture uploads, alias readbacks and temporal list boundaries;
+the early IASetIndexBuffer cannot be relied on across a command-list reset.
+Procedural draws receive a minimum four-byte raw stream instead of a zero-element
+SRV. These are shared renderer changes without game-title conditions.
+
+The per-list command_trace ring retains at most 128 diagnostic records for
+texture descriptors, copies, root bindings, render targets, scissor, index view,
+pipeline/draw parameters and Close. It is a trace of the principal guest draw
+path, not a complete GPU API capture. Close publishes it in graphics.command_trace;
+preflight detects incomplete emulator bindings, alignment and heap bounds before
+issuing a draw and preserves the trace on validation failure.
+
+The SDK negative control produces message 211 for an absent index buffer. On
+Windows this is a warning with defined zero reads and Close can succeed; it does
+not reproduce or establish the cause of the Xbox E_INVALIDARG. The original Xbox
+failure still requires hardware confirmation. The corrections remove identified
+state-loss/initialization hazards and provide evidence if another rejection occurs.
+
+Scripted gameplay accepts --recording-reset to force one synchronous list reset
+between index upload and final draw binding. It submits and fences that prefix,
+then verifies continued rendering through the normal renderer. Run close_report.py,
+recording_report.py and overlay_report.py after the isolated gameplay run. The
+component suite separately checks the SDK warning, a restored indexed GPU draw,
+and negative preflight cases. No package installation or physical input is used.
+
+The gameplay action scheduler guards against unsigned time underflow when the
+sampler publishes its start time between main-thread clock reads. Menu timeline
+CSV records actual action times; overlay checks use those intervals and reject
+actions dispatched before their scheduled time.
+
+
+### 0.1.35.41: portable texture formats and recording-local barriers
+
+DXGI format 69 (G8R8_G8B8_UNORM) is a packed RGB pair, not a two-channel
+texture. Guest G8B8/HILO8 now use RG8 with the matching component mapping.
+The shared CPU uploader already expands the two packed guest RGB-pair formats
+and UWP RGB5A1 to BGRA8; their resource/SRV format and upload allocation now
+match that output. This has no title-specific condition. Final presentation RGB
+and opacity handling remain unchanged.
+
+Uploads use GetCopyableFootprints for the actual host resource, including mip,
+array and 3D subresources. Allocation covers complete padded rows written by the
+CPU converter, not merely the last useful byte returned by the API.
+https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getcopyablefootprints
+
+All native barrier sites pass through a per-command-list state tracker. Only
+states established by earlier transitions in that recording are authoritative:
+stale StateBefore is corrected, redundant transitions are omitted, and a repeated
+UAV state emits a UAV barrier. Mixed mip/layer/depth-stencil plane states are
+split as necessary. First-use states remain the caller's responsibility; the
+tracker does not guess global states across lists or implicit promotion/decay.
+Split/alias barriers and opaque external FidelityFX dispatch invalidate affected
+knowledge. Resource identities are retained until the caller's fenced reset.
+https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12
+
+Close publishes graphics.resource_trace (last 128 transition observations),
+including format, requested/effective before, after, subresource and correction
+counters. An unsupported private-data interface falls back to ordinary barriers
+and reports supported=false. This is supplementary evidence, not a full GPU
+capture or proof that every command in a list is valid.
+
+native_pso_library.py runs 18 shared-converter/GPU-load/pixel-readback cases for
+six guest formats and odd/even dimensions. It also executes mixed depth/stencil
+plane transitions and rejects SDK error/corruption messages. The footprint
+planner is checked for cube mip chains and shrinking 3D depth. After gameplay,
+portable_texture_report.py checks recorded RG8 use, absence of packed DXGI
+formats 68/69 and successful presentation/Close. Windows regression success must
+not be presented as reproduction or confirmation of the original Xbox HRESULT.
+
+
+### 0.1.35.42: depth memory textures and resource-state preflight
+
+Memory Z16 UNORM uses R16_UNORM rather than an integer SRV. Z24 UNORM is
+converted to normalized R32_FLOAT after guest endian/swizzle decoding, excluding
+stencil. RSX Z16F e4m12 and Z24F are decoded to R32_FLOAT with the common RSX
+depth codec; neither is an IEEE half/float bit reinterpretation. Attachment SRVs
+retain the existing native typeless depth/plane mapping. D1R5G5B5 forces alpha=1,
+independent of its unused high bit. Presentation RGB is unchanged.
+
+The component suite queries shader-sampling support for all 27 memory texture
+mappings and executes 42 pixel-readback cases across 14 guest formats, including
+four depth encodings, 16-bit packed colors and odd row widths. New-resource
+creation checks the device's actual format/dimension/sampling support and reports
+guest format, host format and required/available flags if unsupported. A passed
+Windows capability query does not establish Xbox driver support.
+
+Barrier preflight rejects incompatible exclusive write/read combinations,
+missing RT/DS/UAV creation flags, DENY_SHADER_RESOURCE conflicts, invalid
+subresources, invalid split flags, null transition resources and unknown barrier
+types. Upload/readback heaps preserve immutable states; a read subset requested
+for an upload heap stays GENERIC_READ without emitting an illegal transition.
+Alias barriers with either resource null invalidate all recording-local state
+knowledge. Split barriers are bounds/flag/state checked and forwarded; their
+states are deliberately forgotten rather than guessed across split work.
+
+Rejected transitions publish rejected/validation_error in resource_trace before
+throwing. Twelve deliberate negative cases verify rejection before GPU recording;
+a valid list then closes and executes without SDK errors. No game-title special
+case or package/certificate installation is involved.

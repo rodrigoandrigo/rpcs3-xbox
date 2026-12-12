@@ -11,10 +11,19 @@
 #include "stdafx.h"
 #include <algorithm>
 #include <winsock2.h>
+#include <fileapifromapp.h>
+#include <d3d12sdklayers.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
 #include "uwp_storage_paths.h"
 #include "uwp_compile_screen.h"
+#include "Emu/RSX/D3D12/D3D12MemoryHelpers.h"
+#include "Emu/RSX/D3D12/D3D12TextureUpload.h"
+#include "Emu/RSX/D3D12/D3D12TextureConversion.h"
+#include "Emu/RSX/D3D12/D3D12Formats.h"
+#include "Emu/RSX/D3D12/D3D12ResourceStates.h"
+#include "Emu/RSX/D3D12/D3D12Readback.h"
+#include "Emu/RSX/Common/TextureUtils.h"
 #include "uwp_localized.h"
 #include "uwp_telemetry.h"
 #include "uwp_xaml.h"
@@ -309,6 +318,7 @@ namespace
 	std::string choose_cache_dir()
 	{
         d3d12::runtime::failure_writer=+[]{save_graphics_diagnostic(true);};
+        d3d12::runtime::session_writer=+[]{save_graphics_diagnostic(false);};
 		const std::string local_cache = g_local_dir + "rpcs3/cache/";
 		g_android_cache_dir = local_cache;
 		std::string note;
@@ -726,13 +736,42 @@ namespace
         if(!fs::create_path(folder))return;
         auto write=[&](const std::string& name)
         {
-            const auto path=folder+name;
-            if(fs::write_file(path+".tmp",fs::rewrite,report))fs::rename(path+".tmp",path,true);
+            const auto path=folder+name,temporary=path+".tmp";
+            fs::file pending(temporary,fs::rewrite);
+            if(!pending || pending.write(report.data(),report.size())!=report.size())
+            {sys_log.error("Diagnostic write failed: %s (%s)",temporary,fs::g_tls_error);return false;}
+            pending.sync();pending.close();
+            bool replaced=false;
+            const auto destination=winrt::to_hstring(path),source=winrt::to_hstring(temporary);
+            DWORD replacement_error=ERROR_SUCCESS;
+            for(unsigned retry=0;retry<5;++retry)
+            {
+                // Use the UWP replacement API for an existing published file.
+                // MoveFileFromApp cannot replace it atomically.
+                if(ReplaceFileFromAppW(destination.c_str(),source.c_str(),nullptr,0,nullptr,nullptr))
+                {replaced=true;break;}
+                replacement_error=GetLastError();
+                if((replacement_error==ERROR_FILE_NOT_FOUND||replacement_error==ERROR_PATH_NOT_FOUND)&&fs::rename(temporary,path,true))
+                {replaced=true;break;}
+                Sleep(10);
+            }
+            if(!replaced)
+            {sys_log.error("Diagnostic replacement failed: %s (Win32=%u), current snapshot retained at %s",path,replacement_error,temporary);return false;}
+            fs::file verify(path,fs::read);
+            if(!verify||verify.to_string()!=report)
+            {sys_log.error("Diagnostic verification failed: %s",path);return false;}
+            return true;
         };
-        write("latest.json");
+        // A session-specific snapshot cannot be confused with a prior launch,
+        // even if another process holds an old latest.json handle open.
+        write(fmt::format("session-%llu.json",d3d12::runtime::session_id.load()));
+        if(!write("latest.json"))sys_log.error("Current diagnostic session=%llu sequence=%llu was not published to latest.json",d3d12::runtime::session_id.load(),d3d12::runtime::report_sequence.load());
         const auto title=Emu.GetTitleID();
         if(!title.empty()&&title.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==std::string::npos)write(title+".json");
-        if(failure){write("last-failure.json");logs::listener::sync_all();}
+        // Refresh the failure snapshot while this failed session is alive, not
+        // just in the first callback; a transient export/sharing lock can clear.
+        if(failure||d3d12::runtime::last_error.load())write("last-failure.json");
+        if(failure)logs::listener::sync_all();
     }
     void record_graphics_failure(HRESULT hr,ID3D11Device* host,const char* where)
     {

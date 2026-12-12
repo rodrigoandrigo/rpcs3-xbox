@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include "Emu/RSX/D3D12/D3D12ResourceStates.h"
 #include "Emu/RSX/D3D12/D3D12UwpPresentation.h"
 #include "Emu/RSX/D3D12/D3D12Readback.h"
 #include "Emu/RSX/D3D12/D3D12ShaderSplat.h"
@@ -104,7 +105,7 @@ uint4 ps_pack():SV_Target0 {
   ComPtr<ID3D12DescriptorHeap> sampler_heap;winrt::check_hresult(device->CreateDescriptorHeap(&sampler_hd,IID_PPV_ARGS(&sampler_heap)));
   struct input {float color[4];UINT control,mode,remap,unused;};unsigned cases=0;
   auto check=[&](input data,UINT mapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING){
-   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));
+   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
    if(!cases){const float original[]{.1f,.5f,.75f,1.f};commands->ClearRenderTargetView(source_view,original,0,nullptr);const float other[]{.8f,.2f,.3f,1.f};commands->ClearRenderTargetView(mip_view,other,0,nullptr);
     auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);commands->ResourceBarrier(1,&barrier);}
    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=desc.Format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Texture2D.MipLevels=2;srv.Shader4ComponentMapping=mapping;
@@ -170,7 +171,7 @@ uint4 ps_pack():SV_Target0 {
   device->CreateRenderTargetView(packed_image.Get(),nullptr,source_view);
   UINT packing_cases=0;
   auto check_packing=[&](input data,const std::array<UINT,4>& expected,bool exact){
-   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));
+   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
    commands->SetGraphicsRootSignature(root.Get());commands->SetGraphicsRoot32BitConstants(0,8,&data,0);commands->SetPipelineState(packed_pipeline.Get());
    const D3D12_VIEWPORT vp{0,0,1,1,0,1};const D3D12_RECT rect{0,0,1,1};commands->RSSetViewports(1,&vp);commands->RSSetScissorRects(1,&rect);
    commands->OMSetRenderTargets(1,&source_view,FALSE,nullptr);commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);commands->DrawInstanced(3,1,0,0);
@@ -203,7 +204,7 @@ uint4 ps_pack():SV_Target0 {
   device->CreateRenderTargetView(source.Get(),nullptr,source_view);
   unsigned display_cases=0;
   for(float alpha:{0.f,8.f/255.f,1.f})for(bool ram:{false,true}){
-   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));
+   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
    auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(source.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);commands->ResourceBarrier(1,&barrier);
    const float color[]{.1f,.5f,.75f,alpha};commands->ClearRenderTargetView(source_view,color,0,nullptr);
    barrier=CD3DX12_RESOURCE_BARRIER::Transition(source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);commands->ResourceBarrier(1,&barrier);
