@@ -67,3 +67,6 @@ struct emu_callbacks
 };
 
 extern emu_callbacks g_emu_callbacks;
+
+// Separate optional hook preserves the existing callback table ABI.
+inline std::function<void(std::string)> g_emu_save_state_failed;

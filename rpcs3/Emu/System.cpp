@@ -3529,7 +3529,8 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			{
 				struct scoped_success_guard
 				{
-					bool save_state_success = false;
+                    bool save_state_success = false;
+                    std::string failure_reason="The game could not be prepared for a save state.";
 					~scoped_success_guard()
 					{
 						if (!save_state_success)
@@ -3539,6 +3540,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 							// Reset after_kill_callback (which is usually used for Emu.Restart in combination with savestates)
 							Emu.after_kill_callback = nullptr;
+                            if(g_emu_save_state_failed)
+                                g_emu_callbacks.call_from_main_thread([reason=std::move(failure_reason)]()
+                                {if(g_emu_save_state_failed)g_emu_save_state_failed(reason);},nullptr);
 						}
 					}
 				} success_guard {};
@@ -3547,6 +3551,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 				if (!try_lock_spu_threads_in_a_state_compatible_with_savestates(false, &paused_spus))
 				{
+                    success_guard.failure_reason="SPU threads could not be prepared. Enable SPU savestate compatible mode and restart the game before trying again.";
 					sys_log.error("Failed to savestate: failed to lock SPU threads execution.");
 
 					if (!g_cfg.savestate.compatible_mode)
@@ -3582,6 +3587,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 					// Unlock SPUs
 					try_lock_spu_threads_in_a_state_compatible_with_savestates(true);
 
+                    success_guard.failure_reason=vdec_error?"A video decoder is active. Finish the cutscene or configure LLE libvdec.sprx, then retry.":"The game is saving its own data. Wait until it finishes and retry.";
 					savedata_error = !vdec_error; // For now it is implied a savedata error
 
 					if (vdec_error)
