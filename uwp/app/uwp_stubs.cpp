@@ -5,11 +5,13 @@
 #include <functional>
 #include <thread>
 
-// Desktop RPCS3 pumps Qt events while waiting; the UWP shell has no Qt event loop.
+extern "C" void uwp_pump_main_thread_events();
+// Stop/restart/save/load completion callbacks must run while the owner waits.
 void qt_events_aware_op(int repeat_duration_ms, std::function<bool()> wrapped_op)
 {
 	while (!wrapped_op())
 	{
+        uwp_pump_main_thread_events();
 		std::this_thread::sleep_for(std::chrono::milliseconds(repeat_duration_ms ? repeat_duration_ms : 1));
 	}
 }

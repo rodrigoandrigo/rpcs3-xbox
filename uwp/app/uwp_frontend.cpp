@@ -581,6 +581,7 @@ namespace uwp_frontend
 		host_info g_host;
 		atomic_t<bool> g_ready{false};
 		atomic_t<bool> g_in_game{false};
+        atomic_t<bool> g_menu_close_requested{false};
 		atomic_t<bool> g_paused_by_menu{false}; // the pause menu paused the emulator
 		atomic_t<bool> g_paused_by_suspend{false}; // suspend_game() paused the emulator
 
@@ -1829,12 +1830,7 @@ namespace uwp_frontend
 					{
 						if (g_ui)
 							g_ui->menu.reset();
-						g_paused_by_menu = false;
-						g_host.run_on_main([i]()
-						{
-							ui_log.notice("UI: loading save state %u from the pause menu", i);
-							boot_current_game_savestate(false, i);
-						});
+                        load_state(i);
 					}});
 				}
 				return items;
@@ -2776,7 +2772,9 @@ namespace uwp_frontend
 		if (!fs::is_file(g_host.local_dir + "autoboot"))
 			rescan();
 		// Is a newer release on GitHub? The header shows the answer.
+#ifndef RPCS3_UWP_GAMEPLAY_TEST
 		uwp_update::start([]() { g_data_serial++; });
+#endif
 		g_ready = true;
 	}
 
@@ -3076,6 +3074,10 @@ namespace uwp_frontend
 			add("Video", "Output scaling", &g_cfg.video.output_scaling, {}, "How the picture is scaled to the screen. FSR sharpens it.");
 			add("Video", "FSR sharpening", &g_cfg.video.rcas_sharpening_intensity, range(0, 100, 10), "Only with FSR output scaling.", "%");
 			add("Video", "Stretch to the screen", &g_cfg.video.stretch_to_display_area, on_off, "Fills the screen instead of keeping the game's aspect ratio.");
+
+            add("Save states", "SPU savestate compatible mode", &g_cfg.savestate.compatible_mode, on_off,
+                "Applies after restarting the game. Improves save state compatibility; may reduce performance.");
+            out.back().on_restart=true;
 
 			add("Audio", "Volume", &g_cfg.audio.volume, {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "200"}, {}, "%");
 			add("Audio", "Audio buffering", &g_cfg.audio.enable_buffering, on_off, "Smooths out crackling when the game runs below full speed.");
@@ -3982,6 +3984,16 @@ namespace uwp_frontend
 		reload_friends();
 	}
 
+    void on_save_state_failed(std::string reason)
+    {
+        g_host.run_on_main([reason=std::move(reason)]()
+        {
+            g_paused_by_menu=false;
+            if(Emu.IsPaused())Emu.Resume();
+            post_modal("Save state failed",reason+" The game has been resumed.");
+        });
+    }
+
 	void save_state()
 	{
 		g_host.run_on_main([]()
@@ -3998,6 +4010,43 @@ namespace uwp_frontend
 			Emu.Kill(false, true);
 		});
 	}
+
+    bool consume_menu_close_request(){return g_menu_close_requested.exchange(false);}
+    bool load_state(u32 slot)
+    {
+        if(slot<1||slot>4||!boot_current_game_savestate(true,slot))return false;
+        g_host.run_on_main([slot]()
+        {
+            g_paused_by_menu=false;
+            ui_log.notice("UI: loading save state %u from the pause menu",slot);
+            if(!boot_current_game_savestate(false,slot))
+                post_modal("Couldn't load the save state","The save state is unavailable or could not be loaded.");
+            else g_menu_close_requested=true;
+        });
+        return true;
+    }
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+    std::string diagnostic_pause_settings()
+    {
+        auto copy=std::make_unique<cfg_root>();
+        ensure(copy->from_string(g_cfg.to_string()));
+        std::string report="[";
+        unsigned count=0;
+        for(auto& item:make_pause_settings())
+        {
+            auto* node=find_node(copy.get(),node_path(item.node));ensure(node);
+            const auto original=node->to_string();
+            const auto values=setting_values(item);ensure(!values.empty());
+            for(const auto& value:values)ensure(node->from_string(value));
+            ensure(node->from_string(original));
+            if(count++)report+=",";
+            report+=fmt::format("{\"label\":\"%s\",\"values\":%u,\"restart_only\":%s}",item.label,values.size(),item.on_restart?"true":"false");
+        }
+        report+="]";
+        ui_log.success("PAUSE_SETTINGS_SCHEMA_PASS: %u settings; every advertised value parsed in isolated config",count);
+        return report;
+    }
+#endif
 
 	bool has_save_states()
 	{

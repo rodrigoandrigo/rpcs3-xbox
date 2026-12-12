@@ -5,6 +5,7 @@ DWORD diagnostic_pipeline_library_check()
     try
     {
         using Microsoft::WRL::ComPtr;
+        g_cfg.video.renderer.set(video_renderer::d3d12);
         ensure(!g_uwp_pso_library);
         // Disabled startup must not even dereference a device or root signature.
         d3d12::pso::init(nullptr,nullptr,nullptr,0,g_uwp_pso_library);
@@ -59,6 +60,18 @@ float4 ps():SV_Target0 {return float4(.25,.5,.75,1);}
         ++d3d12::runtime::shown;++d3d12::runtime::presented;
         ensure(std::string(d3d12::runtime::diagnosis())=="presenting");
         fs::write_file(g_local_dir+"diagnostic-regression.json",fs::rewrite,d3d12::runtime::json());
+        ensure(!d3d12::runtime::allow_driver_cache(true,true));
+        ensure(d3d12::runtime::allow_driver_cache(false,true));
+        ensure(!d3d12::runtime::allow_driver_cache(false,false));
+        fs::write_file(g_local_dir+"report-regression.json",fs::rewrite,d3d12::runtime::report("NPUB30373",131,131));
+        d3d12::runtime::failure(0x887a0005,0x887a0006,0x887a0005,"injected_device_loss");
+        ensure(std::string(d3d12::runtime::diagnosis())=="graphics_error");
+        ensure(fs::is_file(g_local_dir+"diagnostics/last-failure.json"));
+        d3d12::runtime::failure(0x80004005,0,0,"later_error");
+        ensure(d3d12::runtime::last_error==0x887a0005);
+        ensure(std::string(d3d12::runtime::failure_source.load())=="injected_device_loss");
+        sys_log.success("DEVICE_FAILURE_REPORT_PASS: immediate atomic JSON snapshot; first failure retained; Xbox opaque PSO cache blocked");
+        d3d12::runtime::begin_session();
         sys_log.success("RUNTIME_DIAGNOSTIC_PASS: shader/PSO waits, first flip, GPU readback and host delivery distinguished");
         ensure(uwp_storage::xbox_hdd0=="D:/DevelopmentFiles/RPCS3/dev_hdd0/");
         ensure(uwp_storage::xbox_hdd1=="D:/DevelopmentFiles/RPCS3/dev_hdd1/");

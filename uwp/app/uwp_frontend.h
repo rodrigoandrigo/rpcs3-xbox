@@ -224,6 +224,12 @@ namespace uwp_frontend
 	bool has_trophies(); // the running game has a trophy set
 	void open_trophies();
 	void open_friends(); // RPCN friends and requests (needs an account)
+	bool consume_menu_close_request();
+	bool load_state(u32 slot); // Queues a validated existing save state.
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+	std::string diagnostic_pause_settings();
+#endif
+	void on_save_state_failed(std::string reason);
 	void save_state();   // saves and goes on playing (or quits, with the Suspend setting)
 	bool has_save_states();
 	void open_load_state();

@@ -42,6 +42,9 @@
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/Core/RSXUwpOptions.h"
 #include "Emu/RSX/D3D12/D3D12RuntimeStatus.h"
+#ifdef HAVE_D3D12
+#include "Emu/RSX/D3D12/D3D12Failure.h"
+#endif
 #include "Emu/RSX/D3D12/D3D12DisplayTransfer.h"
 #if defined(RPCS3_UWP_GAMEPLAY_TEST) && defined(HAVE_D3D12)
 #include "Emu/RSX/D3D12/D3D12PipelineLibrary.h"
@@ -288,6 +291,7 @@ namespace
 		rsx::overlays::queue_message(std::string("Screenshot saved to " + path));
 	}
 
+    void save_graphics_diagnostic(bool failure=false);
     bool xbox_storage()
     {
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
@@ -304,6 +308,7 @@ namespace
 	// LocalState/storage can name a folder instead, or say "local" to keep it in LocalState.
 	std::string choose_cache_dir()
 	{
+        d3d12::runtime::failure_writer=+[]{save_graphics_diagnostic(true);};
 		const std::string local_cache = g_local_dir + "rpcs3/cache/";
 		g_android_cache_dir = local_cache;
 		std::string note;
@@ -710,29 +715,43 @@ namespace
 		return usage;
 	}
 
+    void save_graphics_diagnostic(bool failure)
+    {
+        if(g_cfg.video.renderer!=video_renderer::d3d12 || !d3d12::runtime::initialized)return;
+        static std::mutex writer_mutex;
+        std::lock_guard lock(writer_mutex);
+        const auto report=d3d12::runtime::report(Emu.GetTitleID(),g_progr_pdone.load(),g_progr_ptotal.load(),static_cast<unsigned>(Emu.GetStatus()),Emu.IsPaused());
+        sys_log.notice("D3D12 diagnostic: %s",report);
+        const auto folder=g_local_dir+"diagnostics/";
+        if(!fs::create_path(folder))return;
+        auto write=[&](const std::string& name)
+        {
+            const auto path=folder+name;
+            if(fs::write_file(path+".tmp",fs::rewrite,report))fs::rename(path+".tmp",path,true);
+        };
+        write("latest.json");
+        const auto title=Emu.GetTitleID();
+        if(!title.empty()&&title.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==std::string::npos)write(title+".json");
+        if(failure){write("last-failure.json");logs::listener::sync_all();}
+    }
+    void record_graphics_failure(HRESULT hr,ID3D11Device* host,const char* where)
+    {
+        unsigned native_reason=0;
+#ifdef HAVE_D3D12
+        if(g_cfg.video.renderer==video_renderer::d3d12)
+            native_reason=static_cast<unsigned>(d3d12::diagnostics::check_bound_device(where));
+#endif
+        const auto reason=host?static_cast<unsigned>(host->GetDeviceRemovedReason()):0;
+        d3d12::runtime::failure(static_cast<unsigned>(hr),native_reason,reason,where);
+    }
+
 	void log_app_memory(std::string_view when)
 	{
 		UINT64 limit = 0;
 		const UINT64 usage = get_app_memory_usage(&limit);
 		sys_log.notice("UWP: app memory %.3f GB of %.3f GB (%s)", usage / 1073741824.0, limit / 1073741824.0, when);
 		log_memory_breakdown();
-        if (g_cfg.video.renderer==video_renderer::d3d12 && d3d12::runtime::initialized)
-        {
-            const auto data=d3d12::runtime::json();
-            sys_log.notice("D3D12 diagnostic: %s",data);
-            const auto folder=g_local_dir+"diagnostics/";
-            if (fs::create_path(folder))
-            {
-                const auto report=fmt::format("{{\"title_id\":\"%s\",\"ppu_done\":%u,\"ppu_total\":%u,\"graphics\":%s}}",Emu.GetTitleID(),g_progr_pdone.load(),g_progr_ptotal.load(),data);
-                if(fs::write_file(folder+"latest.json.tmp",fs::rewrite,report)) fs::rename(folder+"latest.json.tmp",folder+"latest.json",true);
-                const auto title=Emu.GetTitleID();
-                if(!title.empty()&&title.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==std::string::npos)
-                {
-                    const auto path=folder+title+".json";
-                    if(fs::write_file(path+".tmp",fs::rewrite,report))fs::rename(path+".tmp",path,true);
-                }
-            }
-        }
+        save_graphics_diagnostic();
 		// Also in a small file of its own: the console ends an app silently when it runs out of
 		// memory, and RPCS3.log may have stopped at its size cap long before that.
 		if (fs::file f{g_local_dir + "memory.log", fs::write + fs::create + fs::append})
@@ -864,9 +883,17 @@ namespace
 			g_state = shell_state::running;
 #ifndef RPCS3_UWP_GAMEPLAY_TEST
 			uwp_telemetry::on_game_started();
-			uwp_frontend::on_emulation_started();
+
 #endif
+            if(uwp_frontend::model_ready())uwp_frontend::on_emulation_started();
 		};
+        g_emu_save_state_failed=[](std::string reason)
+        {
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+            fs::write_file(g_local_dir+"save-state-failure.txt",fs::rewrite,reason);
+#endif
+            if(uwp_frontend::model_ready())uwp_frontend::on_save_state_failed(std::move(reason));
+        };
 		g_emu_callbacks.on_pause = []() {};
 		g_emu_callbacks.on_resume = []() {};
 		g_emu_callbacks.on_stop = []()
@@ -882,8 +909,9 @@ namespace
 			}
 #ifndef RPCS3_UWP_GAMEPLAY_TEST
 			uwp_telemetry::on_game_stopped();
-			uwp_frontend::on_emulation_stopped();
+
 #endif
+            if(uwp_frontend::model_ready())uwp_frontend::on_emulation_stopped();
 		};
 		g_emu_callbacks.on_ready = []() {};
 		// Called on the Stop Watchdog thread after 10 s (25 s while held). Desktop RPCS3 asks whether to keep
@@ -1222,7 +1250,7 @@ namespace
 			// Off by default: on .51 CreatePipelineLibrary removed the D3D12 device on the Xbox.
 			g_uwp_pso_library = fs::is_file(g_local_dir + "pso_library") && !fs::is_file(g_local_dir + "no_pso_library");
 			sys_log.always()("UWP: D3D12 PSO library: %s", g_uwp_pso_library ? "on" : "off");
-            g_uwp_single_pso_cache=!fs::is_file(g_local_dir+"no_single_pso_cache");
+            g_uwp_single_pso_cache=d3d12::runtime::allow_driver_cache(xbox_storage(),!fs::is_file(g_local_dir+"no_single_pso_cache"));
             sys_log.always()("UWP: single-PSO disk cache: %s (capability gated; no pipeline library)",g_uwp_single_pso_cache?"on":"off");
 			g_mem_watch = !fs::is_file(g_local_dir + "no_mem_watch");
 			sys_log.always()("UWP: app memory poll every second: %s", g_mem_watch ? "on" : "off");
@@ -2093,7 +2121,7 @@ namespace
 				}
 				const HRESULT hr_present = sc->Present(1, 0);
                 if(SUCCEEDED(hr_present)&&have_frame){++d3d12::runtime::presented;d3d12::runtime::last_presented=d3d12::runtime::now_ms();}
-                if(FAILED(hr_present))d3d12::runtime::last_error=static_cast<unsigned>(hr_present);
+                if(FAILED(hr_present))record_graphics_failure(hr_present,dev,"legacy_present");
 
 				static u32 frames = 0;
 				static shell_state last_logged = shell_state::booting;
@@ -2229,7 +2257,7 @@ namespace
 			}
 			const HRESULT hr_present = g.sc->Present(1, 0);
             if(SUCCEEDED(hr_present)&&game.have_frame){++d3d12::runtime::presented;d3d12::runtime::last_presented=d3d12::runtime::now_ms();}
-            if(FAILED(hr_present))d3d12::runtime::last_error=static_cast<unsigned>(hr_present);
+            if(FAILED(hr_present))record_graphics_failure(hr_present,g.dev,"xaml_present");
 			if (++frames == 1 || hr_present != last_hr)
 				sys_log.notice("UWP: XAML frame %u, state %u, Present: 0x%08x", frames, static_cast<u32>(st), static_cast<u32>(hr_present));
 			if (hr_present == DXGI_ERROR_DEVICE_REMOVED || hr_present == DXGI_ERROR_DEVICE_RESET)
@@ -2390,6 +2418,11 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 	// Keep the red screen up so the user can see it; the emulator thread stops here.
 	for (;;)
 		Sleep(INFINITE);
+}
+
+extern "C" void uwp_pump_main_thread_events()
+{
+    if(GetCurrentThreadId()==g_main_thread_id)run_main_thread_queue();
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)

@@ -1803,6 +1803,7 @@ namespace uwp_xaml
 
 				if (uwp_frontend::model_ready())
 				{
+                    if(uwp_frontend::consume_menu_close_request())close_pause();
 					sync_screen();
 					sync_text();
 				}

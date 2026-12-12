@@ -1,4 +1,5 @@
 #include "uwp_pso_library_check.inc"
+#include "uwp_menu_regression.inc"
 // Included only in the standalone diagnostic build, inside the shell namespace.
 HANDLE diagnostic_crash_file = INVALID_HANDLE_VALUE;
 LPTOP_LEVEL_EXCEPTION_FILTER diagnostic_previous_filter = nullptr;
@@ -14,6 +15,9 @@ LONG WINAPI diagnostic_crash_filter(EXCEPTION_POINTERS* exception)
         record->NumberParameters>1 ? record->ExceptionInformation[1] : 0,
         record->NumberParameters ? record->ExceptionInformation[0] : 0,
         context->Rax, context->Rcx, context->Rdx, context->R8, context->R9, context->Rsp);
+    MEMORY_BASIC_INFORMATION page{};
+    if(record->NumberParameters>1&&VirtualQuery(reinterpret_cast<void*>(record->ExceptionInformation[1]),&page,sizeof(page)))
+        size+=std::snprintf(text+size,sizeof(text)-size,"memory: state=%lx protect=%lx type=%lx allocation=%p region=%p bytes=%llx\n",page.State,page.Protect,page.Type,page.AllocationBase,page.BaseAddress,static_cast<unsigned long long>(page.RegionSize));
     void* frames[32];
     const auto count = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
     for (USHORT i=0; i<count && size<3500; ++i)
@@ -94,6 +98,7 @@ DWORD diagnostic_gameplay_session()
     g_cfg.net.net_active.set(np_internet_status::disabled);
     g_cfg.video.perf_overlay.enabled.set(false);
     g_cfg.core.llvm_threads.set(4);
+    if(fs::is_file(g_local_dir+"savestate-compatible"))g_cfg.savestate.compatible_mode.set(true);
     g_cfg.core.libraries_control.set_set({});
     Emulator::SaveSettings(g_cfg.to_string(), {});
     const u64 boot_start = GetTickCount64();
@@ -152,6 +157,12 @@ DWORD diagnostic_gameplay_session()
         }
         std::fclose(csv);
     });
+    if(fs::is_file(g_local_dir+"menu-actions"))
+    {
+        fs::write_file(g_local_dir+"autoboot",fs::rewrite,std::string("diagnostic"));
+        uwp_frontend::init({g_local_dir,get_package_dir(),[](std::function<void()> fn)
+        {g_emu_callbacks.call_from_main_thread(std::move(fn),nullptr);}, {}});
+    }
     const auto result = Emu.BootGame(target, "", false);
     if (result != game_boot_result::no_errors)
     {
@@ -166,8 +177,11 @@ DWORD diagnostic_gameplay_session()
     const u64 startup_seconds = fs::is_file(g_local_dir + "startup-duration")
         ? std::strtoull(spec("startup-duration").c_str(), nullptr, 10) : 600;
     const u64 startup_duration = std::clamp<u64>(startup_seconds, 15, 7200) * 1000;
+    auto menu_actions=diagnostic_menu_actions();
+    usz menu_index=0;
+    u64 menu_delay=0;
     u64 next_control_poll=0;
-    while ((run_start ? GetTickCount64() - run_start.load() < duration
+    while ((run_start ? GetTickCount64() - run_start.load() < duration+menu_delay
                       : GetTickCount64() - boot_start < startup_duration) && g_state != shell_state::failed)
     {
         const u64 now=GetTickCount64();
@@ -177,6 +191,19 @@ DWORD diagnostic_gameplay_session()
             if (fs::is_file(g_local_dir+"stop.request")) break;
         }
         run_main_thread_queue();
+        while(run_start && menu_index<menu_actions.size() && now-run_start.load()>=menu_actions[menu_index].at_ms+menu_delay)
+        {
+            const auto action_start=GetTickCount64();
+            try {diagnostic_menu_action_run(menu_actions[menu_index++].name);}
+
+            catch(const std::exception& error)
+            {
+                fs::write_file(g_local_dir+"failure.txt",fs::rewrite,std::string(error.what()));
+                g_state=shell_state::failed;break;
+            }
+            const auto elapsed=GetTickCount64()-action_start;
+            if(elapsed>250)menu_delay+=elapsed;
+        }
         Sleep(10);
     }
     sampling = false;

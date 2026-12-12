@@ -331,7 +331,7 @@ namespace
 		return hr;
 	}
 
-	char g_status[160] = "not installed";
+	char g_status[160] = "Dozen allocation monitor inactive (not a native renderer status)";
 }
 
 // Called once before the Vulkan device is created (Dozen has loaded d3d12.dll by then).
