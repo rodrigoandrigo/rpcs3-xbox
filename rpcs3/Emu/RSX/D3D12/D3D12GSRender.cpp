@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12DisplayTransfer.h"
+#include "D3D12RuntimeStatus.h"
 #include "D3D12Readback.h"
 #include "D3D12GSRender.h"
 #include "D3D12MSAA.h"
@@ -35,6 +36,7 @@
 #include "D3D12TemporalJitter.h"
 
 #include "../rsx_methods.h"
+#include "../Core/RSXUwpOptions.h"
 
 PFN_D3D12_CREATE_DEVICE wrapD3D12CreateDevice;
 PFN_D3D12_GET_DEBUG_INTERFACE wrapD3D12GetDebugInterface;
@@ -43,6 +45,7 @@ PFN_D3D11ON12_CREATE_DEVICE wrapD3D11On12CreateDevice;
 pD3DCompile wrapD3DCompile;
 
 ID3D12Device* g_d3d12_device = nullptr;
+
 
 #define VERTEX_BUFFERS_SLOT 0
 #define FRAGMENT_CONSTANT_BUFFERS_SLOT 1
@@ -218,6 +221,7 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 	}
 	std::tie(m_device, m_command_queue) = d3d12::create_uwp_device();
 	g_d3d12_device = m_device.Get();
+    d3d12::runtime::begin_session();
     ComPtr<IDXGIFactory4> profile_factory;
     ComPtr<IDXGIAdapter1> profile_adapter;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(profile_factory.GetAddressOf()))) &&
@@ -259,7 +263,13 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 	//  - background read-ahead of the FXC disk cache written by compile_cached,
 	//  - DRED auto-breadcrumb/page-fault diagnostics (gated by debug output).
 	d3d12::pso::init(m_device.Get(), m_shared_root_signature.Get(),
-		root_signature_blob->GetBufferPointer(), root_signature_blob->GetBufferSize());
+		root_signature_blob->GetBufferPointer(), root_signature_blob->GetBufferSize(),
+#ifdef RPCS3_UWP
+        g_uwp_pso_library, g_uwp_single_pso_cache
+#else
+        true, false
+#endif
+    );
 	d3d12::shader_cache::warm_readahead();
 	d3d12::diagnostics::reset();
 	d3d12::diagnostics::setup(m_device.Get());
@@ -470,6 +480,7 @@ void D3D12GSRender::emit_draw()
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
 	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
 
+    d3d12::runtime::operation drawing(d3d12::runtime::stage::draw);
 	std::chrono::time_point<steady_clock> program_load_start = steady_clock::now();
 	load_program();
 	std::chrono::time_point<steady_clock> program_load_end = steady_clock::now();
@@ -1315,8 +1326,8 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         storage.dirty_textures.push_back(std::move(resolved));
     }
     const auto postprocess = d3d12::presentation().postprocess();
-    const UINT width = postprocess.width ? postprocess.width : static_cast<UINT>(display.width);
-    const UINT height = postprocess.height ? postprocess.height : static_cast<UINT>(display.height);
+    const UINT width = d3d12::display_extent(postprocess.width, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_width())) : 0, static_cast<UINT>(display.width));
+    const UINT height = d3d12::display_extent(postprocess.height, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_height())) : 0, static_cast<UINT>(display.height));
     ensure(width && height);
     if (postprocess.color_space != d3d12::output_color_space::srgb && postprocess.transfer == d3d12::source_transfer::linear)
     {
@@ -1424,7 +1435,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(original_source,
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET)));
     CHECK_HRESULT(commands->Close());
-    storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);
+    {d3d12::runtime::operation submitting(d3d12::runtime::stage::submit);storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);}
     // Script-only same-frame comparison. Copy after submitting the producer so
     // source and display output represent the identical guest frame.
     if (const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT"))
@@ -1474,6 +1485,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     m_temporal_prefix_tainted=false;
     storage.dirty_textures.push_back(output); // retain through producer GPU completion
     d3d12::presentation().publish(output.Get(), postprocess.color_space, postprocess.white_nits);
+    d3d12::runtime::published(display.width,display.height,width,height);
     CHECK_HRESULT(m_command_queue->Signal(storage.frame_finished_fence.Get(), storage.fence_value));
     CHECK_HRESULT(storage.frame_finished_fence->SetEventOnCompletion(storage.fence_value++, storage.frame_finished_handle));
     storage.in_use = true;

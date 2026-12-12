@@ -1,4 +1,5 @@
 #include "D3D12UwpPresentation.h"
+#include "D3D12RuntimeStatus.h"
 #include "d3dx12.h"
 #include <winrt/base.h>
 #include <stdexcept>
@@ -111,6 +112,7 @@ void wait_readback(readback_context& context)
 
 cpu_frame collect_readback(readback_context& context, std::vector<std::uint8_t> pixels = {})
 {
+    runtime::operation reading(runtime::stage::readback);
     wait_readback(context);
     void* mapped = nullptr;
     const CD3DX12_RANGE read_range(0, context.total_bytes);

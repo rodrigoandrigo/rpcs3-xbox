@@ -179,6 +179,7 @@ namespace d3d12
 								{
 									*out = blob.Detach();
 									if (loaded_from_disk) *loaded_from_disk = true;
+                                    ++runtime::shader_hits;
 									return S_OK;
 								}
 							}
@@ -189,10 +190,10 @@ namespace d3d12
 			} // Close cached file before replacing it (Windows file sharing).
 
 			// Owner-side cache probing/finalization keeps filesystem work out of workers.
-			if (defer_on_miss && !supplied_bytecode) return E_PENDING;
+			if (defer_on_miss && !supplied_bytecode) {++runtime::shader_misses;return E_PENDING;}
 			HRESULT hr = S_OK;
 			if (supplied_bytecode) { supplied_bytecode->AddRef(); *out = supplied_bytecode; }
-			else hr = wrapD3DCompile(src, src_size, source_name, defines, include, entry, profile, flags1, flags2, out, errors);
+			else {runtime::operation compiling(runtime::stage::fxc);hr = wrapD3DCompile(src, src_size, source_name, defines, include, entry, profile, flags1, flags2, out, errors);}
 			if (SUCCEEDED(hr) && !*out) hr = E_FAIL;
 			if (SUCCEEDED(hr) && *out)
 			{

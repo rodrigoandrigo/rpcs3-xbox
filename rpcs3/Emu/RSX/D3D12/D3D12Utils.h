@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include "D3D12RuntimeStatus.h"
 #include <cassert>
 #include <wrl/client.h>
 #include "Emu/Memory/vm.h"
@@ -33,6 +34,7 @@ inline std::string get_hresult_message(HRESULT hr)
 
 inline void check_hresult(HRESULT result)
 {
+    if (FAILED(result)) d3d12::runtime::last_error=static_cast<unsigned>(result);
     if (FAILED(result)) fmt::throw_exception("HRESULT 0x%08X: %s", static_cast<u32>(result), get_hresult_message(result));
 }
 #define CHECK_HRESULT(expr) check_hresult((expr))
