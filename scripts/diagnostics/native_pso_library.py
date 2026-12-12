@@ -58,7 +58,26 @@ def main():
                       failure['graphics']['last_hresult'] == 0x887a0005 and
                       failure['graphics']['native_removed_reason'] == 0x887a0006 and
                       latest.get('schema') == 2 and 'DEVICE_FAILURE_REPORT_PASS' in log)
-        passed = (failure_ok and diagnostic.get('diagnosis') == 'presenting' and diagnostic.get('output_width') == 1920 and process['exit_code'] == 0 and not process['timed_out'] and
+        snapshot_path=user/'snapshot-regression.json'
+        snapshot=json.loads(snapshot_path.read_text()) if snapshot_path.exists() else {}
+        snapshots_ok=(snapshot.get('sequence',0)>1 and snapshot.get('session_id',0)>0 and snapshot.get('written_at_ms',0)>0 and
+                      snapshot.get('session_id')==failure.get('session_id') and
+                      latest.get('session_id')!=failure.get('session_id') and
+                      latest.get('graphics',{}).get('last_hresult')==0)
+        resource_file = user / 'resource-state-regression.json'
+        resource = json.loads(resource_file.read_text()) if resource_file.exists() else {}
+        planes_file = user / 'resource-planes-regression.json'
+        planes = json.loads(planes_file.read_text()) if planes_file.exists() else {}
+        planes_ok = (planes.get('supported') and planes.get('corrected',0) >= 1 and
+                     {e['subresource'] for e in planes.get('history',[])} >= {0,1,0xffffffff})
+        support_file=user/'texture-format-support.json'
+        support=json.loads(support_file.read_text()) if support_file.exists() else {}
+        preflight_file=user/'resource-preflight-regression.json'
+        preflight=json.loads(preflight_file.read_text()) if preflight_file.exists() else {}
+        additional_ok=(support.get('result')=='PASS' and len(support.get('formats',[]))==27 and preflight.get('rejected')==12 and bool(preflight.get('validation_error')))
+        resource_ok = (additional_ok and planes_ok and resource.get('supported') and resource.get('corrected', 0) >= 2 and resource.get('redundant', 0) >= 1 and
+                       'PORTABLE_TEXTURE_FORMATS_PASS' in log and 'RESOURCE_TRANSITIONS_PASS' in log and 'RESOURCE_STATE_PREFLIGHT_PASS' in log and 'TEXTURE_FORMAT_SUPPORT_PASS' in log)
+        passed = (resource_ok and snapshots_ok and failure_ok and diagnostic.get('diagnosis') == 'presenting' and diagnostic.get('output_width') == 1920 and process['exit_code'] == 0 and not process['timed_out'] and
                   result_file.exists() and result_file.read_text().strip() == 'PASS' and
                   (user / 'session.done').is_file() and
                   'NATIVE_PSO_LIBRARY_DISABLED_PASS' in log and
@@ -67,10 +86,15 @@ def main():
                   'HOST_FRAME_EXTENT_PASS' in log and
                   'RUNTIME_DIAGNOSTIC_PASS' in log and
                   'COMPILE_SCREEN_PARITY_PASS' in log and
+                  'COMMAND_LIST_OWNERSHIP_PASS' in log and
+                  'COMMAND_RECORDING_VALIDATION_PASS' in log and
+                  'LATE_INDEX_REBIND_PASS' in log and
+                  'MISSING_INDEX_NEGATIVE_CONTROL_PASS' in log and
+                  'DIAGNOSTIC_REFRESH_PASS' in log and
                   'D3D12 PSO library: off' in log and
                   'D3D12 native pipeline library: disabled' in log and not artifacts)
         results.append(dict(name=name, result='PASS' if passed else 'FAIL', process=process,
-                            library_artifacts=artifacts, runtime_diagnostic=diagnostic, failure_report=failure, log=str(log_file)))
+                            texture_support=support, resource_preflight=preflight, resource_planes=planes, resource_transitions=resource, library_artifacts=artifacts, runtime_diagnostic=diagnostic, failure_report=failure, log=str(log_file)))
     report = dict(result='PASS' if all(r['result'] == 'PASS' for r in results) else 'FAIL',
                   executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
                   installed=False, certificate_store_modified=False,

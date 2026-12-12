@@ -28,12 +28,24 @@ def main():
             right=sum(mask[y*w+x] for y in range(h//2) for x in range(w//2,w))
             left=sum(mask[y*w+x] for y in range(h//2,h) for x in range(w//2))
             frames.append(dict(path=str(path),running_seconds=round(t,2),top_right=right,bottom_left=left,mask_sha256=hashlib.sha256(mask).hexdigest()))
-    before=[f for f in frames if 4<f['running_seconds']<18]
-    off=[f for f in frames if 27<f['running_seconds']<42]
-    after=[f for f in frames if f['running_seconds']>53]
+    timeline=user/'menu-timeline.csv'
+    if timeline.exists():
+        actions=list(csv.DictReader(timeline.open()))
+        pauses=[row for row in actions if row['action']=='pause']
+        refreshes=[row for row in actions if row['action']=='native_refresh']
+        resumes=[row for row in actions if row['action']=='resume']
+        before=[f for f in frames if offset+2<int(Path(f['path']).stem.split('_')[1])<float(pauses[0]['begin_ms'])/1000-.5]
+        off=[f for f in frames if float(refreshes[0]['end_ms'])/1000+.5<int(Path(f['path']).stem.split('_')[1])<float(pauses[1]['begin_ms'])/1000-.5]
+        after=[f for f in frames if int(Path(f['path']).stem.split('_')[1])>float(resumes[1]['end_ms'])/1000+1]
+    else:
+        before=[f for f in frames if 4<f['running_seconds']<18]
+        off=[f for f in frames if 27<f['running_seconds']<42]
+        after=[f for f in frames if f['running_seconds']>53]
     expected=[line.split()[1] for line in Path(__file__).with_name('overlay_actions.txt').read_text().splitlines() if line.strip()]
     events=(user/'menu-events.txt').read_text().splitlines()
-    checks=dict(loading_bars=all(v['loading']==800 and abs(v['compiling']-v['value']*8)<=1 for v in progress),
+    schedule=[int(line.split()[0])*1000 for line in Path(__file__).with_name('overlay_actions.txt').read_text().splitlines() if line.strip()]
+    schedule_ok=not timeline.exists() or all(float(row['begin_ms'])+100>=offset*1000+at for row,at in zip(actions,schedule))
+    checks=dict(timeline_schedule=schedule_ok,loading_bars=all(v['loading']==800 and abs(v['compiling']-v['value']*8)<=1 for v in progress),
         overlay_initial=bool(before) and all(f['top_right']>100 for f in before),
         overlay_disabled=bool(off) and all(f['top_right']==0 and f['bottom_left']==0 for f in off),
         overlay_reenabled_moved=bool(after) and all(f['bottom_left']>100 and f['top_right']==0 for f in after),
