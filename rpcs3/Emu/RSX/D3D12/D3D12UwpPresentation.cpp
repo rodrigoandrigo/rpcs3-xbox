@@ -1,3 +1,4 @@
+#include "D3D12ResourceStates.h"
 #include "D3D12UwpPresentation.h"
 #include "D3D12RuntimeStatus.h"
 #include "d3dx12.h"
@@ -67,6 +68,7 @@ struct readback_context
         }
         winrt::check_hresult(allocator->Reset());
         winrt::check_hresult(commands->Reset(allocator.Get(), nullptr));
+        d3d12::barriers::reset(commands.Get());
     }
 };
 }
@@ -88,11 +90,11 @@ void submit_readback(readback_context& context, ID3D12Device* device, ID3D12Comm
     context.source = image; // The queued copy owns its source until completion.
     auto* commands = context.commands.Get();
     auto transition = CD3DX12_RESOURCE_BARRIER::Transition(image, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->ResourceBarrier(1, &transition);
+    d3d12::barriers::record(commands,1, &transition);
     const CD3DX12_TEXTURE_COPY_LOCATION source(image, 0), destination(context.staging.Get(), footprint);
     commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     transition = CD3DX12_RESOURCE_BARRIER::Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    commands->ResourceBarrier(1, &transition);
+    d3d12::barriers::record(commands,1, &transition);
     winrt::check_hresult(commands->Close());
     ID3D12CommandList* lists[]{commands}; queue->ExecuteCommandLists(1, lists);
     winrt::check_hresult(queue->Signal(context.fence.Get(), ++context.serial));
