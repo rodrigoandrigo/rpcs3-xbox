@@ -96,7 +96,7 @@ DWORD diagnostic_gameplay_session()
     if (g_cfg.video.log_programs) fs::create_path(fs::get_cache_dir()+"shaderlog/");
     g_cfg.audio.renderer.set(audio_renderer::null);
     g_cfg.net.net_active.set(np_internet_status::disabled);
-    g_cfg.video.perf_overlay.enabled.set(false);
+    g_cfg.video.perf_overlay.enabled.set(fs::is_file(g_local_dir+"native-overlays"));
     g_cfg.core.llvm_threads.set(4);
     if(fs::is_file(g_local_dir+"savestate-compatible"))g_cfg.savestate.compatible_mode.set(true);
     g_cfg.core.libraries_control.set_set({});

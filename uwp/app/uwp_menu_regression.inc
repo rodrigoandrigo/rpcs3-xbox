@@ -40,6 +40,23 @@ void diagnostic_menu_action_run(const std::string& name)
             MENU_CHECK(!rsx->renderer()->present_frame(info)); // Synthetic refresh must not submit guest commands.
         }
     }
+    else if(name=="overlay_off"||name=="overlay_on"||name=="overlay_graphs"||name=="overlay_layout")
+    {
+        MENU_CHECK(Emu.IsPaused());
+        const auto settings=uwp_frontend::get_settings();
+        for(u32 i=0;i<settings.size();++i)
+        {
+            const auto& setting=settings[i];
+            if(setting.label=="Stats overlay"&&(name=="overlay_off"||name=="overlay_on"))
+                uwp_frontend::set_setting(i,name=="overlay_on"?1:0);
+            if(name=="overlay_graphs"&&(setting.label=="Framerate graph"||setting.label=="Frame time graph"))
+                uwp_frontend::set_setting(i,1);
+            if(name=="overlay_layout"&&(setting.label=="Position"||setting.label=="Font size"))
+                uwp_frontend::set_setting(i,(setting.current+1)%setting.values.size());
+        }
+        run_main_thread_queue();
+        if(name=="overlay_on"||name=="overlay_off")MENU_CHECK(g_cfg.video.perf_overlay.enabled.get()==(name=="overlay_on"));
+    }
     else if(name=="settings")
     {
         MENU_CHECK(Emu.IsPaused());

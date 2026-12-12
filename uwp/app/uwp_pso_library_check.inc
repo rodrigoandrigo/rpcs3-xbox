@@ -47,9 +47,9 @@ float4 ps():SV_Target0 {return float4(.25,.5,.75,1);}
         const auto native_ppu=uwp_compile::select(10,3,2,1,true,"");
         const auto vulkan_ppu=uwp_compile::select(10,3,2,1,false,"");
         ensure(native_ppu.active&&native_ppu.title==vulkan_ppu.title&&native_ppu.done==vulkan_ppu.done&&native_ppu.total==vulkan_ppu.total);
-        {d3d12::runtime::operation job(d3d12::runtime::stage::fxc);auto progress=uwp_compile::select(10,10,0,0,true,"");ensure(progress.active&&progress.title=="Compiling shaders");}
-        {d3d12::runtime::operation job(d3d12::runtime::stage::pipeline);auto progress=uwp_compile::select(10,10,0,0,true,"");ensure(progress.active&&progress.title=="Compiling pipelines");}
-        sys_log.success("COMPILE_SCREEN_PARITY_PASS: shared PPU screen; native shaders and pipelines feed the same screen model");
+        {d3d12::runtime::operation job(d3d12::runtime::stage::fxc);auto progress=uwp_compile::select(10,10,0,0,true,"");ensure(!progress.active&&progress.title=="Compiling PPU code");}
+        {d3d12::runtime::operation job(d3d12::runtime::stage::pipeline);auto progress=uwp_compile::select(10,10,0,0,true,"");ensure(!progress.active&&progress.title=="Compiling PPU code");}
+        sys_log.success("COMPILE_SCREEN_PARITY_PASS: shared PPU screen; RSX compilation uses shared native dialogs");
         ensure(std::string(d3d12::runtime::diagnosis())=="waiting_for_first_guest_flip");
         {d3d12::runtime::operation stage(d3d12::runtime::stage::fxc);ensure(std::string(d3d12::runtime::diagnosis())=="compiling_shaders");}
         {d3d12::runtime::operation stage(d3d12::runtime::stage::pipeline);ensure(std::string(d3d12::runtime::diagnosis())=="creating_pipeline");}

@@ -10,6 +10,7 @@
 
 #include "stdafx.h"
 #include "uwp_frontend.h"
+namespace rsx::overlays { void reset_performance_overlay(); }
 #include "uwp_firmware.h"
 #include "uwp_update.h"
 #include "uwp_patches.h"
@@ -1086,6 +1087,8 @@ namespace uwp_frontend
 			g_host.run_on_main([names = node_path(node), value = node->to_string()]()
 			{
 				persist_in_game_setting(names, value);
+                if (std::find(names.begin(),names.end(),"Performance Overlay")!=names.end())
+                    rsx::overlays::reset_performance_overlay();
 			});
 		}
 
