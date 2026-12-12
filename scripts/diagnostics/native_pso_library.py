@@ -47,7 +47,18 @@ def main():
                      if path.is_file() and (path.name.startswith('pso_library.') or path.name == 'pso_manifest.bin' or path.parent.name == 'pso_blobs')]
         diagnostic_file = user / 'diagnostic-regression.json'
         diagnostic = json.loads(diagnostic_file.read_text()) if diagnostic_file.exists() else {}
-        passed = (diagnostic.get('diagnosis') == 'presenting' and diagnostic.get('output_width') == 1920 and process['exit_code'] == 0 and not process['timed_out'] and
+        report_file = user / 'report-regression.json'
+        full_report = json.loads(report_file.read_text()) if report_file.exists() else {}
+        failure_file = user / 'diagnostics/last-failure.json'
+        failure = json.loads(failure_file.read_text()) if failure_file.exists() else {}
+        latest_file = user / 'diagnostics/latest.json'
+        latest = json.loads(latest_file.read_text()) if latest_file.exists() else {}
+        failure_ok = (full_report.get('schema') == 2 and full_report.get('title_id') == 'NPUB30373' and
+                      failure.get('graphics', {}).get('failure_source') == 'injected_device_loss' and
+                      failure['graphics']['last_hresult'] == 0x887a0005 and
+                      failure['graphics']['native_removed_reason'] == 0x887a0006 and
+                      latest.get('schema') == 2 and 'DEVICE_FAILURE_REPORT_PASS' in log)
+        passed = (failure_ok and diagnostic.get('diagnosis') == 'presenting' and diagnostic.get('output_width') == 1920 and process['exit_code'] == 0 and not process['timed_out'] and
                   result_file.exists() and result_file.read_text().strip() == 'PASS' and
                   (user / 'session.done').is_file() and
                   'NATIVE_PSO_LIBRARY_DISABLED_PASS' in log and
@@ -59,7 +70,7 @@ def main():
                   'D3D12 PSO library: off' in log and
                   'D3D12 native pipeline library: disabled' in log and not artifacts)
         results.append(dict(name=name, result='PASS' if passed else 'FAIL', process=process,
-                            library_artifacts=artifacts, runtime_diagnostic=diagnostic, log=str(log_file)))
+                            library_artifacts=artifacts, runtime_diagnostic=diagnostic, failure_report=failure, log=str(log_file)))
     report = dict(result='PASS' if all(r['result'] == 'PASS' for r in results) else 'FAIL',
                   executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
                   installed=False, certificate_store_modified=False,

@@ -20,6 +20,35 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def serialized_gameplay():
+    import contextlib
+    import msvcrt
+    import tempfile
+    import time
+
+    @contextlib.contextmanager
+    def lock():
+        path = Path(tempfile.gettempdir()) / 'rpcs3-xbox-gameplay.lock'
+        with path.open('a+b') as file:
+            file.seek(0, 2)
+            if not file.tell():
+                file.write(b'0')
+                file.flush()
+            while True:
+                file.seek(0)
+                try:
+                    msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(.25)
+            try:
+                yield
+            finally:
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+    return lock()
+
+
 def main():
     from PIL import Image
     p = argparse.ArgumentParser()
@@ -32,6 +61,8 @@ def main():
     p.add_argument('--seconds', type=int, default=180)
     p.add_argument('--startup-seconds', type=int, default=600, help='Separate first-boot/LLVM preparation budget')
     p.add_argument('--input-script', type=Path)
+    p.add_argument('--menu-script', type=Path, help='Timed emulator menu actions on the owned emulator thread')
+    p.add_argument('--savestate-compatible', action='store_true')
     p.add_argument('--reuse-run', type=Path)
     p.add_argument('--warm-cache-run', type=Path)
     p.add_argument('--debugger', type=Path)
@@ -108,6 +139,10 @@ def main():
         '60 start 150\n65 cross 150\n75 cross 150\n'
         '90 right 12000\n105 cross+right 300\n110 right 15000\n')
     (user / 'autopress').write_text(script)
+    if a.savestate_compatible:
+        (user / 'savestate-compatible').write_text('1')
+    if a.menu_script:
+        (user / 'menu-actions').write_text(a.menu_script.read_text())
     if a.rsx_idle_sleep is not None:
         (user / 'rsx_idle_sleep').write_text(str(a.rsx_idle_sleep))
     if a.gpu_debug:
@@ -184,4 +219,5 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    with serialized_gameplay():
+        raise SystemExit(main())
