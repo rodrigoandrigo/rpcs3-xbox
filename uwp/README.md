@@ -262,12 +262,22 @@ Native D3D12 uses the existing compilation screen for PPU code, shaders and pipe
 Compiled shaders and individual driver PSO blobs are retained across launches. The
 pipeline library remains disabled by default; individual PSO caching does not enable
 `CreatePipelineLibrary`. Unsupported or invalid cache entries fall back to compilation.
+On Xbox, both opaque driver cache paths are disabled before any cache capability query,
+blob load or `GetCachedBlob` call; shader bytecode and LLVM caches remain enabled.
+This conservative policy avoids using desktop driver cache interfaces on the console
+driver while the cause of console device removal is investigated.
 The `no_single_pso_cache` marker disables individual PSO caching. First-time PPU/LLVM
 compilation is still necessary; console compilation times require Xbox measurements.
 
 `LocalState/diagnostics/latest.json` and `LocalState/diagnostics/<TITLE_ID>.json`
 record compilation activity, longest operations, cache hits/misses, HRESULT,
 guest/output/received dimensions and produced/received/uploaded/presented frames.
+Reports use JSON schema 2. The first graphics failure writes `last-failure.json`
+immediately, together with `latest.json`, retaining the original error even if later
+Present calls fail. The report includes the failure source, last tracked native API,
+and separate native D3D12 and host D3D11 removal reasons. DRED is enabled before native
+device creation when its settings interface is available; removal queries dump its
+breadcrumbs and page-fault information to RPCS3.log. Missing DRED support is tolerated.
 They distinguish waiting for a guest flip, compilation, readback, rejected dimensions
 and host presentation. These reports are also summarized in RPCS3.log.
 Native presentation scales the guest image to the host's dimensions before upload,
@@ -285,6 +295,36 @@ diagnostic transitions on a private desktop. The GPU presentation test in
 `uwp/d3d12-check` checks scaling and D3D11 host upload/copy/readback. These are Windows
 component tests, not Xbox hardware validation. Package audits reject
 `rpcs3_uwp_importcheck.exe`; the helper may be built but is not shipped.
+The component regression also injects a failure into the reporting path (without
+removing a real GPU), parses both JSON snapshots and checks first-error retention.
+
+### Scripted in-game menu regression
+
+`scripts/diagnostics/gameplay.py --menu-script scripts/diagnostics/menu_actions.txt
+--savestate-compatible` exercises the shared pause-menu callbacks on the emulator's
+owner thread. Use the normal firmware, PKG, runtime, executable and isolated output
+arguments of the gameplay runner; allow at least 210 seconds after game startup.
+Then run `python scripts/diagnostics/menu_report.py --run <run-directory>`.
+The script covers pause/resume, synthetic native refreshes while paused, every
+advertised setting value in an independent configuration, selected live settings,
+trophies when available, the offline friends screen, screenshot, save/load state,
+restart and stop. The report separately audits all nine XAML button bindings.
+It does not activate packaged XAML or verify Xbox controller focus or online RPCN.
+
+For rejected-save recovery, run with `--menu-script
+scripts/diagnostics/menu_recovery_actions.txt`, omit `--savestate-compatible`, and
+allow 145 seconds. Audit with `menu_report.py --recovery --actions
+scripts/diagnostics/menu_recovery_actions.txt --run <run-directory>`.
+These tests use an isolated profile, virtual pad, private desktop and owned process
+tree; neither package nor certificate is installed. A missing trophy set is recorded
+as unavailable, matching the hidden button in the actual menu.
+
+Native D3D12 leaves menu-only refreshes and paused presentations to the host's last
+completed image. Screenshot requests consume a completed native readback. Successful
+state loads request closure of the pause panel. If save preparation fails, the UWP
+frontend shows the reason and resumes the game; SPU savestate compatible mode is an
+explicit setting applied on the next boot. Core waits for stop/restart/load completion
+continue processing the UWP main-thread callback queue rather than only sleeping.
 
 ## Branches
 
