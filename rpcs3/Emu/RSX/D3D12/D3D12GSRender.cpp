@@ -6,6 +6,7 @@
 extern atomic_t<bool> g_user_asked_for_screenshot;
 #include "D3D12Readback.h"
 #include "D3D12GSRender.h"
+#include "Emu/RSX/Overlays/Shaders/shader_loading_dialog_native.h"
 #include "D3D12MSAA.h"
 #include "util/vm.hpp"
 #include "Emu/Memory/vm_locking.h"
@@ -352,6 +353,38 @@ D3D12GSRender::~D3D12GSRender()
 
 void D3D12GSRender::on_init()
 {
+    if (m_ctx->rsxthr->overlay_manager())
+    {
+        auto [total,done]=d3d12::shader_cache::warm_progress();
+        if (total)
+        {
+            rsx::shader_loading_dialog_native dialog(m_ctx->rsxthr);
+            dialog.create(rsx::shader_loading_message,rsx::shader_loading_title);
+            dialog.set_limit(0,total);dialog.set_limit(1,total);
+            do
+            {
+                dialog.update_msg(0,rsx::shader_loading_progress(0,done,total));
+                dialog.set_value(0,done);
+                dialog.update_msg(1,rsx::shader_loading_progress(1,0,total));
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                std::tie(total,done)=d3d12::shader_cache::warm_progress();
+            } while (done<total && !Emu.IsStopped());
+            dialog.close();
+        }
+    }
+    if (const char* test_root=std::getenv("RPCS3_XBOX_TEST_ROOT"); test_root && m_ctx->rsxthr->overlay_manager() && fs::is_file(std::string(test_root)+"/native-overlays"))
+    {
+        rsx::shader_loading_dialog_native dialog(m_ctx->rsxthr);
+        dialog.create(rsx::shader_loading_message,rsx::shader_loading_title);
+        dialog.set_limit(0,100);dialog.set_limit(1,100);
+        for (u32 n : {0u,50u,100u})
+        {
+            dialog.update_msg(0,rsx::shader_loading_progress(0,100,100));dialog.set_value(0,100);
+            dialog.update_msg(1,rsx::shader_loading_progress(1,n,100));dialog.set_value(1,n);
+            d3d12::ui::checkpoint(*m_native_ui,*m_ctx->rsxthr,std::string(test_root)+fmt::format("/overlay-loading-%u.png",n));
+        }
+        dialog.close();
+    }
     const bool qos = m_performance_policy.enable();
     rsx_log.notice("D3D12 process performance policy: high_qos=%u honor_timer_resolution=%u", qos, m_performance_policy.honors_timer_resolution());
     const char* capture = std::getenv("RPCS3_D3D12_SCENE_CAPTURE");
@@ -1258,12 +1291,14 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     if (!info.emu_flip)
     {
         ++d3d12::runtime::native_ui_refreshes;
+        if (m_frame) d3d12::ui::refresh(*m_native_ui, *m_ctx->rsxthr, *m_frame);
         return false;
     }
 
     if (Emu.IsPaused())
     {
         ++d3d12::runtime::paused_present_skips;
+        if (m_frame) d3d12::ui::refresh(*m_native_ui, *m_ctx->rsxthr, *m_frame);
         return false; // Retain guest commands until resume; host keeps the completed image.
     }
     if (info.skip_frame)
@@ -1541,13 +1576,13 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     const auto profile_readback_start = steady_clock::now();
     if (m_frame && m_frame->can_consume_frame())
     {
-        d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame](d3d12::cpu_frame&& frame)
+        d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame, ui=m_native_ui, snapshot=d3d12::ui::capture(*m_native_ui, *m_ctx->rsxthr, output->GetDesc().Width, output->GetDesc().Height)](d3d12::cpu_frame&& frame)
         {
             if (host->can_consume_frame())
             {
                 if (g_user_asked_for_screenshot.exchange(false))
                     host->take_screenshot(std::vector<u8>(frame.pixels),frame.width,frame.height,true);
-                host->present_frame(std::move(frame.pixels), frame.width*4, frame.width, frame.height, true);
+                d3d12::ui::deliver(*ui, snapshot, std::move(frame), *host);
             }
         });
     }
