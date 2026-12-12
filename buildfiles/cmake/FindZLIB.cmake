@@ -4,23 +4,11 @@ if(USE_SYSTEM_ZLIB)
     list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR})
 else()
     if(NOT TARGET ZLIB::ZLIB)
-        add_library(ZLIB::ZLIB STATIC IMPORTED GLOBAL)
-        if(MSVC)
-            # On MSVC, zlib builds as zs.lib (Release) / zsd.lib (Debug) in per-config subdirectories
-            set_target_properties(ZLIB::ZLIB PROPERTIES
-                IMPORTED_LOCATION_RELEASE         "${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib/Release/zs.lib"
-                IMPORTED_LOCATION_DEBUG           "${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib/Debug/zsd.lib"
-                IMPORTED_LOCATION_RELWITHDEBINFO  "${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib/RelWithDebInfo/zs.lib"
-                IMPORTED_LOCATION_MINSIZEREL      "${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib/MinSizeRel/zs.lib")
-        elseif(WIN32)
-            # MinGW: zlib adds an "s" suffix to the static library on Windows → libzs.a
-            set_target_properties(ZLIB::ZLIB PROPERTIES
-                IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib/libzs.a")
-        else()
-            # On non-MSVC, zlib OUTPUT_NAME is "z" → libz.a
-            set_target_properties(ZLIB::ZLIB PROPERTIES
-                IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib/libz.a")
-        endif()
+        # Use the actual target so Ninja and multi-config generators both
+        # get the correct archive path and build dependency.
+        add_library(ZLIB::ZLIB INTERFACE IMPORTED GLOBAL)
+        set_target_properties(ZLIB::ZLIB PROPERTIES
+            INTERFACE_LINK_LIBRARIES zlibstatic)
         set_target_properties(ZLIB::ZLIB PROPERTIES
             INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/zlib/zlib;${CMAKE_BINARY_DIR}/3rdparty/zlib/zlib")
     endif()
