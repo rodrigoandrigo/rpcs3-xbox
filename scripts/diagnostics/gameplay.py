@@ -63,6 +63,7 @@ def main():
     p.add_argument('--input-script', type=Path)
     p.add_argument('--menu-script', type=Path, help='Timed emulator menu actions on the owned emulator thread')
     p.add_argument('--savestate-compatible', action='store_true')
+    p.add_argument('--native-overlays', action='store_true')
     p.add_argument('--reuse-run', type=Path)
     p.add_argument('--warm-cache-run', type=Path)
     p.add_argument('--debugger', type=Path)
@@ -139,6 +140,8 @@ def main():
         '60 start 150\n65 cross 150\n75 cross 150\n'
         '90 right 12000\n105 cross+right 300\n110 right 15000\n')
     (user / 'autopress').write_text(script)
+    if a.native_overlays:
+        (user / 'native-overlays').write_text('1')
     if a.savestate_compatible:
         (user / 'savestate-compatible').write_text('1')
     if a.menu_script:

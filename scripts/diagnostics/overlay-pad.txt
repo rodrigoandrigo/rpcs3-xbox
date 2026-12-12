@@ -1,0 +1,5 @@
+35 start 1800
+60 right 18000
+85 cross+right 1500
+90 right 25000
+125 right 20000
