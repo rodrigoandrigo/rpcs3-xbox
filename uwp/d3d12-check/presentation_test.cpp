@@ -1,6 +1,9 @@
 #include "Emu/RSX/D3D12/D3D12UwpPresentation.h"
 #include "Emu/RSX/D3D12/d3dx12.h"
 #include <winrt/base.h>
+#include "Emu/RSX/D3D12/D3D12DisplayTransfer.h"
+#include "Emu/RSX/D3D12/D3D12PostProcess.h"
+#include <d3d11.h>
 #include <cstdio>
 #include <stdexcept>
 #include <mutex>
@@ -129,6 +132,37 @@ int main()
         if (retained_async.size()!=4 || retained_async[0]!=191 || retained_async[3]!=255)
             throw std::runtime_error("Consumer-owned frame was overwritten by recycling");
         if (frames != 20 || pipelined != 20 || asynchronous != 40) throw std::runtime_error("Unexpected frame callback count");
+        d3d12::spatial_pipelines spatial;
+        for(UINT guest_width:{984u,1280u})
+        {
+            const UINT width=d3d12::display_extent(0,1920,guest_width),height=d3d12::display_extent(0,1080,720);
+            ComPtr<ID3D12CommandAllocator> alloc;ComPtr<ID3D12GraphicsCommandList> cmd;
+            winrt::check_hresult(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc)));
+            winrt::check_hresult(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&cmd)));
+            auto source_desc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8G8B8A8_UNORM,guest_width,720,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
+            ComPtr<ID3D12Resource> source;winrt::check_hresult(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&source_desc,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&source)));
+            D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1};ComPtr<ID3D12DescriptorHeap> views;
+            winrt::check_hresult(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&views)));
+            auto rtv=views->GetCPUDescriptorHandleForHeapStart();device->CreateRenderTargetView(source.Get(),nullptr,rtv);
+            const float color[]{.25f,.5f,.75f,0.f};cmd->ClearRenderTargetView(rtv,color,0,nullptr);
+            auto pass=d3d12::run_spatial_pass(device.Get(),cmd.Get(),source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,width,height,d3d12::spatial_pass::scale,spatial,d3d12::display_component_mapping());
+            winrt::check_hresult(cmd->Close());ID3D12CommandList* lists[]{cmd.Get()};queue->ExecuteCommandLists(1,lists);
+            auto frame=d3d12::readback_uwp_frame(device.Get(),queue.Get(),pass->image.Get());
+            if(frame.width!=1920||frame.height!=1080)throw std::runtime_error("Guest dimensions were not adapted to host surface");
+            for(size_t i=0;i<frame.pixels.size();i+=4)if(frame.pixels[i]!=191||frame.pixels[i+1]!=128||frame.pixels[i+2]!=64||frame.pixels[i+3]!=255)throw std::runtime_error("Host scaling changed color or opacity");
+            // Reproduce the real shell's BGRA upload + same-size CopyResource.
+            ComPtr<ID3D11Device> host;ComPtr<ID3D11DeviceContext> context;
+            winrt::check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&host,nullptr,&context));
+            D3D11_TEXTURE2D_DESC desc{};desc.Width=1920;desc.Height=1080;desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.Usage=D3D11_USAGE_DEFAULT;
+            D3D11_SUBRESOURCE_DATA data{frame.pixels.data(),frame.width*4,0};ComPtr<ID3D11Texture2D> texture,staging;
+            winrt::check_hresult(host->CreateTexture2D(&desc,&data,&texture));desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            winrt::check_hresult(host->CreateTexture2D(&desc,nullptr,&staging));context->CopyResource(staging.Get(),texture.Get());
+            D3D11_MAPPED_SUBRESOURCE map{};winrt::check_hresult(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map));
+            for(UINT y=0;y<1080;++y)if(std::memcmp(static_cast<const unsigned char*>(map.pData)+y*map.RowPitch,frame.pixels.data()+y*1920*4,1920*4))throw std::runtime_error("Host display copy lost frame pixels");
+            context->Unmap(staging.Get(),0);
+        }
+        std::puts("D3D12_HOST_PRESENTATION_PASS: 984x720 and 1280x720 -> 1920x1080, opaque RGB, D3D11 host upload/copy/readback");
         std::puts("D3D12_PRESENTATION_PASS: 20 synchronous + 20 pipelined + 40 async frames, FIFO order, slow consumer, error propagation/recovery, grow/shrink sizes, queue changes, BGRA conversion, padded rows, queue synchronization, repeat readback");
         return 0;
     }

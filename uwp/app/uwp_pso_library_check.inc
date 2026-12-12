@@ -1,0 +1,118 @@
+// Standalone diagnostic only; no game, input, XAML or package activation.
+DWORD diagnostic_pipeline_library_check()
+{
+#ifdef HAVE_D3D12
+    try
+    {
+        using Microsoft::WRL::ComPtr;
+        ensure(!g_uwp_pso_library);
+        // Disabled startup must not even dereference a device or root signature.
+        d3d12::pso::init(nullptr,nullptr,nullptr,0,g_uwp_pso_library);
+        d3d12::pso::tick();
+        d3d12::pso::flush();
+        d3d12::pso::shutdown();
+
+        auto [device,queue]=d3d12::create_uwp_device();
+        D3D12_ROOT_SIGNATURE_DESC rd{};
+        ComPtr<ID3DBlob> serialized,errors,vs,ps;
+        CHECK_HRESULT(D3D12SerializeRootSignature(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,&errors));
+        ComPtr<ID3D12RootSignature> root;
+        CHECK_HRESULT(device->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(&root)));
+        const char code[]=R"(
+float4 vs(uint id:SV_VertexID):SV_Position {
+ float2 p=float2((id<<1)&2,id&2);return float4(p*float2(2,-2)+float2(-1,1),0,1);
+}
+float4 ps():SV_Target0 {return float4(.25,.5,.75,1);}
+)";
+        CHECK_HRESULT(D3DCompile(code,sizeof(code)-1,nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vs,errors.ReleaseAndGetAddressOf()));
+        CHECK_HRESULT(D3DCompile(code,sizeof(code)-1,nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,&ps,errors.ReleaseAndGetAddressOf()));
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature=root.Get();pd.VS={vs->GetBufferPointer(),vs->GetBufferSize()};pd.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        pd.BlendState=CD3DX12_BLEND_DESC(D3D12_DEFAULT);pd.RasterizerState=CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        pd.DepthStencilState=CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.StencilEnable=FALSE;
+        pd.SampleMask=UINT_MAX;pd.SampleDesc.Count=1;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        // A disabled module must still create real native graphics pipelines.
+        for (unsigned session=0;session<2;++session)
+        {
+            d3d12::pso::init(device.Get(),root.Get(),serialized->GetBufferPointer(),serialized->GetBufferSize(),g_uwp_pso_library);
+            ComPtr<ID3D12PipelineState> pipeline;
+            CHECK_HRESULT(d3d12::pso::create_cached(device.Get(),&pd,pipeline));
+            ensure(pipeline);
+            d3d12::pso::tick();d3d12::pso::flush();d3d12::pso::shutdown();
+            CHECK_HRESULT(device->GetDeviceRemovedReason());
+        }
+        d3d12::runtime::begin_session();
+        const auto native_ppu=uwp_compile::select(10,3,2,1,true,"");
+        const auto vulkan_ppu=uwp_compile::select(10,3,2,1,false,"");
+        ensure(native_ppu.active&&native_ppu.title==vulkan_ppu.title&&native_ppu.done==vulkan_ppu.done&&native_ppu.total==vulkan_ppu.total);
+        {d3d12::runtime::operation job(d3d12::runtime::stage::fxc);auto progress=uwp_compile::select(10,10,0,0,true,"");ensure(progress.active&&progress.title=="Compiling shaders");}
+        {d3d12::runtime::operation job(d3d12::runtime::stage::pipeline);auto progress=uwp_compile::select(10,10,0,0,true,"");ensure(progress.active&&progress.title=="Compiling pipelines");}
+        sys_log.success("COMPILE_SCREEN_PARITY_PASS: shared PPU screen; native shaders and pipelines feed the same screen model");
+        ensure(std::string(d3d12::runtime::diagnosis())=="waiting_for_first_guest_flip");
+        {d3d12::runtime::operation stage(d3d12::runtime::stage::fxc);ensure(std::string(d3d12::runtime::diagnosis())=="compiling_shaders");}
+        {d3d12::runtime::operation stage(d3d12::runtime::stage::pipeline);ensure(std::string(d3d12::runtime::diagnosis())=="creating_pipeline");}
+        d3d12::runtime::published(1280,720,1920,1080);
+        ensure(std::string(d3d12::runtime::diagnosis())=="waiting_for_gpu_readback");
+        d3d12::runtime::delivered(1920,1080);
+        ensure(std::string(d3d12::runtime::diagnosis())=="waiting_for_host_upload");
+        ++d3d12::runtime::shown;++d3d12::runtime::presented;
+        ensure(std::string(d3d12::runtime::diagnosis())=="presenting");
+        fs::write_file(g_local_dir+"diagnostic-regression.json",fs::rewrite,d3d12::runtime::json());
+        sys_log.success("RUNTIME_DIAGNOSTIC_PASS: shader/PSO waits, first flip, GPU readback and host delivery distinguished");
+        ensure(uwp_storage::xbox_hdd0=="D:/DevelopmentFiles/RPCS3/dev_hdd0/");
+        ensure(uwp_storage::xbox_hdd1=="D:/DevelopmentFiles/RPCS3/dev_hdd1/");
+        const auto migration=g_local_dir+"storage-regression/";
+        ensure(fs::create_path(migration+"old/game/"));
+        ensure(fs::write_file(migration+"old/game/content",fs::rewrite,std::string("original")));
+        u64 files=0,bytes=0;
+        ensure(copy_tree(migration+"old/",migration+"new/",files,bytes));
+        ensure(fs::file(migration+"new/game/content").to_string()=="original");
+        ensure(fs::file(migration+"old/game/content").to_string()=="original");
+        ensure(fs::write_file(migration+"new/game/content",fs::rewrite,std::string("destination-newer")));
+        ensure(copy_tree(migration+"old/",migration+"new/",files,bytes));
+        ensure(fs::file(migration+"new/game/content").to_string()=="destination-newer");
+        sys_log.success("STORAGE_MIGRATION_PASS: fixed Xbox paths; copy verified; source and newer destination retained");
+        D3D12_FEATURE_DATA_SHADER_CACHE support{};
+        const bool single=SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE,&support,sizeof(support)))&&(support.SupportFlags&D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO);
+        const auto before=d3d12::runtime::pso_hits.load();
+        for(unsigned attempt=0;attempt<2;++attempt)
+        {
+            d3d12::pso::init(device.Get(),root.Get(),serialized->GetBufferPointer(),serialized->GetBufferSize(),false,true);
+            ComPtr<ID3D12PipelineState> pipeline;
+            CHECK_HRESULT(d3d12::pso::create_cached(device.Get(),&pd,pipeline));ensure(pipeline);
+            d3d12::pso::shutdown();
+        }
+        if(single)ensure(d3d12::runtime::pso_hits>before);
+        if(single)
+        {
+            const auto folder=fs::get_cache_dir()+"d3d12/single_pso/";
+            for(const auto& entry:fs::dir(folder))if(!entry.is_directory&&entry.name.ends_with(".bin"))
+                ensure(fs::write_file(folder+entry.name,fs::rewrite,std::string("truncated")));
+            const auto misses=d3d12::runtime::pso_misses.load();
+            d3d12::pso::init(device.Get(),root.Get(),serialized->GetBufferPointer(),serialized->GetBufferSize(),false,true);
+            ComPtr<ID3D12PipelineState> recovered;
+            CHECK_HRESULT(d3d12::pso::create_cached(device.Get(),&pd,recovered));ensure(recovered);
+            ensure(d3d12::runtime::pso_misses>misses);
+            d3d12::pso::shutdown();
+            sys_log.success("SINGLE_PSO_CORRUPT_CACHE_PASS: rejected before driver use; direct pipeline creation recovered");
+        }
+        sys_log.success("SINGLE_PSO_CACHE_PASS: supported=%u warm_hits=%llu; pipeline library remains disabled",single,d3d12::runtime::pso_hits.load()-before);
+        ensure(d3d12::display_extent(0,1920,1280)==1920);
+        ensure(d3d12::display_extent(0,1080,720)==1080);
+        ensure(d3d12::display_extent(0,0,720)==720);
+        sys_log.success("HOST_FRAME_EXTENT_PASS: guest 1280x720 targets host 1920x1080");
+        sys_log.success("NATIVE_PSO_LIBRARY_DISABLED_PASS: no device required for disabled init; direct GPU pipeline creation succeeds across two sessions");
+        fs::write_file(g_local_dir+"pso_library_check.result",fs::rewrite,std::string("PASS\n"));
+        return 0;
+    }
+    catch (...)
+    {
+        d3d12::pso::shutdown();
+        fs::write_file(g_local_dir+"pso_library_check.result",fs::rewrite,std::string("FAIL\n"));
+        throw;
+    }
+#else
+    return 40;
+#endif
+}

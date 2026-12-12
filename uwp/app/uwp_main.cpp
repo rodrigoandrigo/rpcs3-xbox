@@ -13,6 +13,8 @@
 #include <winsock2.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
+#include "uwp_storage_paths.h"
+#include "uwp_compile_screen.h"
 #include "uwp_localized.h"
 #include "uwp_telemetry.h"
 #include "uwp_xaml.h"
@@ -38,6 +40,15 @@
 #include "Emu/emu_callbacks.h"
 #include "Emu/IdManager.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
+#include "Emu/RSX/Core/RSXUwpOptions.h"
+#include "Emu/RSX/D3D12/D3D12RuntimeStatus.h"
+#include "Emu/RSX/D3D12/D3D12DisplayTransfer.h"
+#if defined(RPCS3_UWP_GAMEPLAY_TEST) && defined(HAVE_D3D12)
+#include "Emu/RSX/D3D12/D3D12PipelineLibrary.h"
+#include "Emu/RSX/D3D12/D3D12UwpPresentation.h"
+#include "Emu/RSX/D3D12/d3dx12.h"
+#include <d3dcompiler.h>
+#endif
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/Cell/timers.hpp"
@@ -103,7 +114,6 @@ extern u32 g_uwp_desc_pool_max; // VKProgramPipeline.cpp
 extern bool g_uwp_deferred_shader_compile; // VKProgramPipeline.cpp
 extern u32 g_uwp_pipeline_limit; // VKPresent.cpp
 extern bool g_uwp_static_pipeline_state; // VKPipelineCompiler.cpp
-extern bool g_uwp_pso_library; // VKPipelineCompiler.cpp
 #endif
 extern "C" void* uwp_lazy_lookup(const wchar_t* dll, const char* name); // uwp_lazyresolve.c
 namespace rsx { extern u32 g_uwp_rsx_idle_sleep_us; extern bool g_uwp_fifo_partial_line, g_uwp_fifo_retry_cap; } // RSXFIFO.cpp
@@ -177,7 +187,8 @@ namespace
 		bool can_consume_frame() const override { return renderer() == video_renderer::d3d12; }
 		void present_frame(std::vector<u8>&& data, u32 pitch, u32 width, u32 height, bool is_bgra) const override
 		{
-			ensure(is_bgra && pitch == width * 4 && data.size() == usz(pitch) * height);
+            ensure(is_bgra && pitch == width * 4 && data.size() == usz(pitch) * height);
+            d3d12::runtime::delivered(width,height);
 			std::lock_guard lock(g_frame_mutex);
             // Return the previous owned buffer to the producer for reuse.
             // The UI takes its own vector under this same mutex.
@@ -277,6 +288,16 @@ namespace
 		rsx::overlays::queue_message(std::string("Screenshot saved to " + path));
 	}
 
+    bool xbox_storage()
+    {
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+        return false; // Scripted diagnostics never access console/global drives.
+#else
+        static const bool xbox = utils::get_cpu_brand().find("Xbox") != std::string::npos;
+        return xbox;
+#endif
+    }
+    bool copy_tree(const std::string&,const std::string&,u64&,u64&);
 	// The app's own storage on the Xbox (LocalState, drive Q:) has only a few MB free, far too
 	// little for the PPU/SPU/shader caches (hundreds of MB for the XMB alone). Put the cache on
 	// the drive with the most free space (USB or the dev drive) when one has at least 2 GB;
@@ -290,8 +311,9 @@ namespace
 		if (fs::statfs(g_local_dir, st))
 			note += fmt::format("LocalState %llu MB free of %llu MB", st.avail_free >> 20, st.total_size >> 20);
 
-		std::string choice;
-		if (fs::file f{g_local_dir + "storage"})
+        std::string choice;
+        if (xbox_storage()) choice = std::string(uwp_storage::xbox_root);
+        if (!xbox_storage()) if (fs::file f{g_local_dir + "storage"})
 		{
 			choice = fmt::trim(f.to_string(), " \t\r\n");
 			if (choice == "local")
@@ -328,9 +350,19 @@ namespace
 		g_storage_root = choice;
 		rpcs3::utils::g_uwp_savestates_dir = choice + "savestates/";
 
-		// The old cache in LocalState only takes the space the rest of the app needs.
-		if (fs::is_dir(local_cache))
-			fs::remove_all(local_cache, true, true);
+        // Retain caches across upgrades: do not erase the source on migration.
+        const std::string migrated = dir + "storage-migrated-v2";
+        if (!fs::is_file(migrated))
+        {
+            bool copied = true;
+            for (const auto& old : {local_cache, std::string("D:/RPCS3/cache/")})
+            {
+                if (old == dir || !fs::is_dir(old) || (!xbox_storage() && old != local_cache)) continue;
+                u64 files=0, bytes=0;
+                copied &= copy_tree(old,dir,files,bytes);
+            }
+            if (copied) fs::write_file(migrated,fs::rewrite,std::string("ok"));
+        }
 		return note + "; cache on " + dir;
 	}
 
@@ -403,8 +435,42 @@ namespace
 		if (fs::file f{g_local_dir + "storage"})
 			local_wanted = fmt::trim(f.to_string(), " \t\r\n") == "local";
 
-		std::string home;
-		if (fs::file f{home_file})
+        std::string home;
+        if (xbox_storage())
+        {
+            const std::string target(uwp_storage::xbox_root);
+            std::string previous;
+            if (fs::file f{home_file}) previous=fmt::trim(f.to_string()," \t\r\n");
+            for (const char* volume:{"dev_hdd0/","dev_hdd1/"})
+            {
+                const std::string destination=target+volume;
+                ensure(fs::create_path(destination));
+                const std::string marker=destination+".storage-migrated-v2";
+                if (!fs::is_file(marker))
+                {
+                    bool copied=true;
+                    std::vector<std::string> sources{g_android_config_dir+volume,std::string("D:/RPCS3/")+volume};
+                    if (std::string(volume)=="dev_hdd0/" && !previous.empty()) sources.push_back(previous);
+                    for (const auto& source:sources)
+                    {
+                        if (source==destination || !fs::is_dir(source)) continue;
+                        u64 files=0,bytes=0;g_hdd_moving=true;
+                        copied &= copy_tree(source,destination,files,bytes);
+                        g_hdd_moving=false;
+                    }
+                    if (!copied) {g_no_storage="Xbox storage migration incomplete; original data retained. Restart to retry.";return g_no_storage;}
+                    fs::write_file(marker,fs::rewrite,std::string("ok"));
+                }
+            }
+            g_cfg_vfs.load();
+            g_cfg_vfs.dev_hdd0.from_string(target+"dev_hdd0/");
+            g_cfg_vfs.dev_hdd1.from_string(target+"dev_hdd1/");
+            g_cfg_vfs.save();
+            fs::write_file(home_file,fs::rewrite,target+"dev_hdd0/");
+            g_no_storage.clear();
+            return "dev_hdd0 on "+target+"dev_hdd0/, dev_hdd1 on "+target+"dev_hdd1/";
+        }
+        if (fs::file f{home_file})
 			home = fmt::trim(f.to_string(), " \t\r\n");
 		if (home.empty() && !g_storage_root.empty())
 			home = g_storage_root + "dev_hdd0/";
@@ -650,6 +716,23 @@ namespace
 		const UINT64 usage = get_app_memory_usage(&limit);
 		sys_log.notice("UWP: app memory %.3f GB of %.3f GB (%s)", usage / 1073741824.0, limit / 1073741824.0, when);
 		log_memory_breakdown();
+        if (g_cfg.video.renderer==video_renderer::d3d12 && d3d12::runtime::initialized)
+        {
+            const auto data=d3d12::runtime::json();
+            sys_log.notice("D3D12 diagnostic: %s",data);
+            const auto folder=g_local_dir+"diagnostics/";
+            if (fs::create_path(folder))
+            {
+                const auto report=fmt::format("{{\"title_id\":\"%s\",\"ppu_done\":%u,\"ppu_total\":%u,\"graphics\":%s}}",Emu.GetTitleID(),g_progr_pdone.load(),g_progr_ptotal.load(),data);
+                if(fs::write_file(folder+"latest.json.tmp",fs::rewrite,report)) fs::rename(folder+"latest.json.tmp",folder+"latest.json",true);
+                const auto title=Emu.GetTitleID();
+                if(!title.empty()&&title.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==std::string::npos)
+                {
+                    const auto path=folder+title+".json";
+                    if(fs::write_file(path+".tmp",fs::rewrite,report))fs::rename(path+".tmp",path,true);
+                }
+            }
+        }
 		// Also in a small file of its own: the console ends an app silently when it runs out of
 		// memory, and RPCS3.log may have stopped at its size cap long before that.
 		if (fs::file f{g_local_dir + "memory.log", fs::write + fs::create + fs::append})
@@ -1136,11 +1219,11 @@ namespace
 				g_uwp_usleep_spin_us = std::clamp<u64>(v, 1, 5000);
 			}
 			sys_log.always()("UWP: usleep spin: last %u us", g_uwp_usleep_spin_us);
-#ifdef HAVE_VULKAN
 			// Off by default: on .51 CreatePipelineLibrary removed the D3D12 device on the Xbox.
 			g_uwp_pso_library = fs::is_file(g_local_dir + "pso_library") && !fs::is_file(g_local_dir + "no_pso_library");
 			sys_log.always()("UWP: D3D12 PSO library: %s", g_uwp_pso_library ? "on" : "off");
-#endif
+            g_uwp_single_pso_cache=!fs::is_file(g_local_dir+"no_single_pso_cache");
+            sys_log.always()("UWP: single-PSO disk cache: %s (capability gated; no pipeline library)",g_uwp_single_pso_cache?"on":"off");
 			g_mem_watch = !fs::is_file(g_local_dir + "no_mem_watch");
 			sys_log.always()("UWP: app memory poll every second: %s", g_mem_watch ? "on" : "off");
 			g_uwp_um_wait = fs::is_file(g_local_dir + "um_wait");
@@ -1661,6 +1744,11 @@ namespace
 				g_frame_serial = 0;
 				shown_serial = 0;
 			}
+            if(g_frame_serial && g_frame_serial!=shown_serial && (g_frame_width!=c_display_width || g_frame_height!=c_display_height))
+            {
+                ++d3d12::runtime::rejected;shown_serial=g_frame_serial;
+                if(d3d12::runtime::rejected<=8)sys_log.error("UWP: rejected frame %ux%u; host surface is %ux%u",g_frame_width,g_frame_height,c_display_width,c_display_height);
+            }
 			if (g_frame_serial && g_frame_width == c_display_width && g_frame_height == c_display_height)
 			{
 				if (!frame_tex)
@@ -1679,7 +1767,8 @@ namespace
 				{
 					g_frame_pixels.swap(shown_pixels);
 					shown_serial = g_frame_serial;
-					upload = true;
+                    upload = true;
+                    ++d3d12::runtime::shown;d3d12::runtime::last_shown=d3d12::runtime::now_ms();
 				}
 				have_frame = frame_tex != nullptr;
 			}
@@ -1696,6 +1785,11 @@ namespace
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
 	// PPU/SPU code compiles and the last frame has stopped changing, show a loading screen with
 	// the compile progress instead of a plain color or a frozen picture.
+    auto compile_screen()
+    {
+        return uwp_compile::select(g_progr_ptotal,g_progr_pdone,g_progr_ftotal,g_progr_fdone,
+            g_cfg.video.renderer==video_renderer::d3d12,std::string(g_progr_text));
+    }
 	bool show_loading_screen(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv, shell_state st, bool have_frame, bool frame_live)
 	{
 		if (st != shell_state::booting && st != shell_state::running)
@@ -1708,10 +1802,10 @@ namespace
 
 		// The module/file counters belong to the compile in progress; the progress text can
 		// still hold an older message (e.g. the shader cache's "pipeline object N of N").
-		const u32 total = g_progr_ptotal, done = g_progr_pdone;
-		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
-		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
-		const std::string text = compiling ? std::string() : std::string(g_progr_text);
+        const auto progress=compile_screen();
+        const u32 total=progress.total,done=progress.done,ftotal=progress.ftotal,fdone=progress.fdone;
+        const bool compiling=progress.active;
+        const std::string text=progress.text;
 
 		// Over a picture, only when a compile has run 1.5 s (short on-demand compiles don't flash it).
 		static bool was_compiling = false;
@@ -1760,7 +1854,7 @@ namespace
 			std::string title = text, detail;
 			if (compiling)
 			{
-				title = "Compiling PPU code";
+				title = progress.title;
 				if (ftotal)
 					fmt::append(detail, "File %u of %u", fdone, ftotal);
 				if (total)
@@ -1998,6 +2092,8 @@ namespace
 					ctx->ClearRenderTargetView(rtv, st == shell_state::failed ? red : st == shell_state::finished ? green : blue);
 				}
 				const HRESULT hr_present = sc->Present(1, 0);
+                if(SUCCEEDED(hr_present)&&have_frame){++d3d12::runtime::presented;d3d12::runtime::last_presented=d3d12::runtime::now_ms();}
+                if(FAILED(hr_present))d3d12::runtime::last_error=static_cast<unsigned>(hr_present);
 
 				static u32 frames = 0;
 				static shell_state last_logged = shell_state::booting;
@@ -2132,6 +2228,8 @@ namespace
 				g.ctx->ClearRenderTargetView(g.rtv, dark);
 			}
 			const HRESULT hr_present = g.sc->Present(1, 0);
+            if(SUCCEEDED(hr_present)&&game.have_frame){++d3d12::runtime::presented;d3d12::runtime::last_presented=d3d12::runtime::now_ms();}
+            if(FAILED(hr_present))d3d12::runtime::last_error=static_cast<unsigned>(hr_present);
 			if (++frames == 1 || hr_present != last_hr)
 				sys_log.notice("UWP: XAML frame %u, state %u, Present: 0x%08x", frames, static_cast<u32>(st), static_cast<u32>(hr_present));
 			if (hr_present == DXGI_ERROR_DEVICE_REMOVED || hr_present == DXGI_ERROR_DEVICE_RESET)
@@ -2163,9 +2261,9 @@ namespace
 		{
 			ov.loading = true;
 			ov.loading_over_game = false;
-			ov.loading_title = "Moving your PS3 hard drive to the USB drive";
+			ov.loading_title = "Preparing PS3 storage";
 			ov.loading_detail = fmt::format("%llu MB copied so far.\n\nThis happens once: installed games, game data and saves move off the "
-				"console's small app storage. Please keep the app open until the menu appears.", g_hdd_moved_bytes.load() >> 20);
+				"previous storage location. Please keep the app open until the menu appears.", g_hdd_moved_bytes.load() >> 20);
 			ov.loading_done = 0;
 			ov.loading_total = 0;
 			return;
@@ -2195,10 +2293,10 @@ namespace
 		static auto compile_since = std::chrono::steady_clock::now();
 
 		const bool have_frame = g_xaml_have_frame, frame_live = g_xaml_frame_live;
-		const u32 total = g_progr_ptotal, done = g_progr_pdone;
-		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
-		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
-		const std::string text = compiling ? std::string() : std::string(g_progr_text);
+        const auto progress=compile_screen();
+        const u32 total=progress.total,done=progress.done,ftotal=progress.ftotal,fdone=progress.fdone;
+        const bool compiling=progress.active;
+        const std::string text=progress.text;
 
 		const auto now = std::chrono::steady_clock::now();
 		if (compiling && !was_compiling)
@@ -2226,7 +2324,7 @@ namespace
 		std::string title = text, detail;
 		if (compiling)
 		{
-			title = "Compiling PPU code";
+			title = progress.title;
 			if (ftotal)
 				fmt::append(detail, "File %u of %u", fdone, ftotal);
 			if (total)

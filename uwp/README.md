@@ -251,6 +251,41 @@ Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's
 `RPCS3.game.log` (written when the game stops, or at the next launch). `LocalState/memory.log` (and `memory.prev.log`) keeps the
 app memory trend even when RPCS3.log has hit its size cap. A fatal error shows its log line on the red screen.
 
+## Native D3D12 Xbox diagnostics and storage
+
+On Xbox, the emulator uses `D:\DevelopmentFiles\RPCS3\dev_hdd0\`,
+`D:\DevelopmentFiles\RPCS3\dev_hdd1\` and `D:\DevelopmentFiles\RPCS3\cache\`.
+Existing LocalState and legacy `D:\RPCS3\` data are copied once, retaining the
+original files and newer destination files. Diagnostic PC runs keep isolated storage.
+
+Native D3D12 uses the existing compilation screen for PPU code, shaders and pipelines.
+Compiled shaders and individual driver PSO blobs are retained across launches. The
+pipeline library remains disabled by default; individual PSO caching does not enable
+`CreatePipelineLibrary`. Unsupported or invalid cache entries fall back to compilation.
+The `no_single_pso_cache` marker disables individual PSO caching. First-time PPU/LLVM
+compilation is still necessary; console compilation times require Xbox measurements.
+
+`LocalState/diagnostics/latest.json` and `LocalState/diagnostics/<TITLE_ID>.json`
+record compilation activity, longest operations, cache hits/misses, HRESULT,
+guest/output/received dimensions and produced/received/uploaded/presented frames.
+They distinguish waiting for a guest flip, compilation, readback, rejected dimensions
+and host presentation. These reports are also summarized in RPCS3.log.
+Native presentation scales the guest image to the host's dimensions before upload,
+preserving RGB and forcing opacity only at display sampling.
+
+Run the isolated component regression without installing a package:
+
+```powershell
+python scripts/diagnostics/native_pso_library.py --executable <build>/bin/rpcs3_uwp_gameplay.exe --runtime <folder-with-runtime-dlls> --output <results>
+```
+
+It checks disabled-library precedence, cold/warm individual PSO caching and corrupted
+cache recovery when supported, storage copying, common compilation progress and
+diagnostic transitions on a private desktop. The GPU presentation test in
+`uwp/d3d12-check` checks scaling and D3D11 host upload/copy/readback. These are Windows
+component tests, not Xbox hardware validation. Package audits reject
+`rpcs3_uwp_importcheck.exe`; the helper may be built but is not shipped.
+
 ## Branches
 
 - `main`: console-tested work only. Packages are published on the Releases page.

@@ -1,3 +1,4 @@
+#include "uwp_pso_library_check.inc"
 // Included only in the standalone diagnostic build, inside the shell namespace.
 HANDLE diagnostic_crash_file = INVALID_HANDLE_VALUE;
 LPTOP_LEVEL_EXCEPTION_FILTER diagnostic_previous_filter = nullptr;
@@ -38,6 +39,16 @@ LONG WINAPI diagnostic_native_fault(EXCEPTION_POINTERS* exception)
 }
 DWORD diagnostic_gameplay_session()
 {
+    if (fs::is_file(g_local_dir+"pso_library_check"))
+    {
+        const DWORD result=diagnostic_pipeline_library_check();
+        // All test-owned COM resources have been released. Match the isolated
+        // gameplay harness exit, without unrelated host/CRT shutdown paths.
+        fs::write_file(g_local_dir+"session.done",fs::rewrite,std::string("COMPLETED\n"));
+        std::fflush(nullptr);
+        logs::listener::sync_all();
+        ExitProcess(result);
+    }
     diagnostic_crash_file = CreateFileA((g_local_dir+"native-crash.txt").c_str(), GENERIC_WRITE,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     diagnostic_previous_filter = SetUnhandledExceptionFilter(diagnostic_unhandled_filter);

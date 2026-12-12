@@ -30,7 +30,7 @@ target_compile_options(d3d12_presentation_test PRIVATE /EHsc /utf-8 /Zc:preproce
 target_compile_definitions(d3d12_presentation_test PRIVATE RPCS3_UWP
     WINAPI_FAMILY=WINAPI_FAMILY_APP NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_include_directories(d3d12_presentation_test PRIVATE ${RPCS3_ROOT} ${RPCS3_ROOT}/rpcs3)
-target_link_libraries(d3d12_presentation_test PRIVATE d3d12 dxgi windowsapp)
+target_link_libraries(d3d12_presentation_test PRIVATE d3d12 d3d11 d3dcompiler dxgi windowsapp)
 enable_testing()
 add_executable(d3d12_masked_clear_test masked_clear_test.cpp ${RPCS3_ROOT}/rpcs3/Emu/RSX/D3D12/D3D12UwpPresentation.cpp)
 target_compile_features(d3d12_masked_clear_test PRIVATE cxx_std_20)

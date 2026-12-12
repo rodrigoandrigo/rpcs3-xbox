@@ -39,10 +39,6 @@ $redist = "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64"
 $exe = @('bin\rpcs3_uwp.exe', 'uwp\rpcs3_uwp.exe', 'bin\Release\rpcs3_uwp.exe') |
     ForEach-Object { Join-Path $buildRoot $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (!$exe) { throw 'The completed rpcs3_uwp.exe was not found' }
-if (!(Test-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) 'rpcs3_uwp_importcheck.exe'))) {
-    throw 'Build rpcs3_uwp_importcheck before packaging'
-}
-
 # A fresh staging folder avoids deleting previous build artifacts.
 $layout = Join-Path $buildRoot ('msix-layout-' + [guid]::NewGuid().ToString('N'))
 if (!$layout.StartsWith($buildRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
