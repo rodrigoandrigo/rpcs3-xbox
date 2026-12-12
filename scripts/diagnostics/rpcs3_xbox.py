@@ -73,10 +73,11 @@ def unpack_and_verify(package, layout):
     require(not manifest.findall('.//m:PackageDependency', NS), 'External framework package dependency')
     identity = manifest.find('m:Identity', NS)
     require(identity.get('ProcessorArchitecture') == 'x64', 'Expected x64 package')
-    required = ['rpcs3_uwp.exe', 'rpcs3_uwp_importcheck.exe', 'Microsoft.UI.Xaml.dll',
+    required = ['rpcs3_uwp.exe', 'Microsoft.UI.Xaml.dll',
                 'resources.pri', 'd3dcompiler_47.dll', 'msvcp140_app.dll', 'vcruntime140_app.dll',
                 'vulkan_dzn.dll', 'dxcompiler.dll', 'dxil.dll']
     require(all((layout / name).is_file() for name in required), 'Missing bundled runtime files')
+    require(not (layout / 'rpcs3_uwp_importcheck.exe').exists(), 'Diagnostic executable must not be packaged')
     classes = [n.get('ActivatableClassId', '') for n in manifest.iter()]
     require('Microsoft.UI.Xaml.Controls.XamlControlsResources' in classes, 'WinUI activation missing')
     require(not any(n.endswith(('FrameworkPackageDetector', 'CBSPackageDetector')) for n in classes),
