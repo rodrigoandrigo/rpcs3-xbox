@@ -385,3 +385,28 @@ O teste executa o core completo no Windows em desktop privado, com entrada
 virtual temporizada. Nao instala MSIX ou certificado e nao valida gameplay
 na ativacao UWP/XAML nem no hardware Xbox. As otimizacoes sao genericas;
 nao foram adicionadas regras por identificador do Limbo.
+
+
+### Shared RSX compilation screens and metrics (0.1.35.38)
+
+Native D3D12 enables the same `display_manager`, shader-loading message dialog,
+compile notification and performance metrics overlay used by Vulkan. Shader
+cache read-ahead uses the shared loading/progress message source; the UWP PPU
+loading model no longer substitutes renderer-specific shader/pipeline screens.
+D3D12 read-ahead loads DXBC files, not reconstructed guest PSOs; its compilation
+bar does not invent completed pipeline work.
+
+Compiled overlay geometry, fonts and images are copied on the RSX thread, then
+composited onto owned CPU presentation frames. UI-only and paused refreshes use
+the last clean frame without closing or submitting guest command lists. Async
+readback slots own each submission's callback and UI snapshot. Performance
+settings apply immediately through the existing frontend callbacks.
+
+Script regression: run `scripts/diagnostics/gameplay.py --native-overlays` with
+`--input-script scripts/diagnostics/overlay-pad.txt` and
+`--menu-script scripts/diagnostics/overlay_actions.txt` (110 seconds or longer).
+After completion, run `scripts/diagnostics/overlay_report.py --run <run-dir>`.
+It checks loading bars at 0/50/100, overlay visibility, live metrics, relocation,
+graphs, pause/resume and frame delivery using PNG captures and menu events.
+The test uses a private desktop and virtual pad; it installs no package.
+Windows validation does not establish Xbox hardware validation.

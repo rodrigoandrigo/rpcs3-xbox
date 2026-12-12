@@ -99,8 +99,13 @@ int main()
             last_image = image;
             for (unsigned repeat=0; repeat<8; ++repeat)
             {
-                {std::lock_guard lock(expected_mutex); expected.emplace_back(width,height);}
-                d3d12::enqueue_uwp_frame(device.Get(), repeat<4 ? queue.Get() : other_queue.Get(), image.Get(),consume);
+                unsigned ticket;
+                {std::lock_guard lock(expected_mutex); ticket=static_cast<unsigned>(expected.size());expected.emplace_back(width,height);}
+                d3d12::enqueue_uwp_frame(device.Get(), repeat<4 ? queue.Get() : other_queue.Get(), image.Get(),[&,ticket](d3d12::cpu_frame&& frame)
+                {
+                    if(asynchronous!=ticket)throw std::runtime_error("Frame used another submission callback/overlay");
+                    consume(std::move(frame));
+                });
             }
         }
         d3d12::finish_uwp_frames();
@@ -163,7 +168,7 @@ int main()
             context->Unmap(staging.Get(),0);
         }
         std::puts("D3D12_HOST_PRESENTATION_PASS: 984x720 and 1280x720 -> 1920x1080, opaque RGB, D3D11 host upload/copy/readback");
-        std::puts("D3D12_PRESENTATION_PASS: 20 synchronous + 20 pipelined + 40 async frames, FIFO order, slow consumer, error propagation/recovery, grow/shrink sizes, queue changes, BGRA conversion, padded rows, queue synchronization, repeat readback");
+        std::puts("D3D12_PRESENTATION_PASS: 20 synchronous + 20 pipelined + 40 async frames, per-frame callback/overlay ownership, FIFO order, slow consumer, error propagation/recovery, grow/shrink sizes, queue changes, BGRA conversion, padded rows, queue synchronization, repeat readback");
         return 0;
     }
     catch (const winrt::hresult_error& e)
