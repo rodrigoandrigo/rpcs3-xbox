@@ -449,6 +449,7 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 {
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
 	if (user_index != 0 || !state) return ERROR_DEVICE_NOT_CONNECTED;
+    if(const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT");root&&fs::is_file(std::string(root)+"/controller.disconnected"))return ERROR_DEVICE_NOT_CONNECTED;
     static std::mutex virtual_pad_mutex;
     std::lock_guard virtual_lock(virtual_pad_mutex);
 	*state = {};

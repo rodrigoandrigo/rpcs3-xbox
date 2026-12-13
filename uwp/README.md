@@ -326,6 +326,28 @@ frontend shows the reason and resumes the game; SPU savestate compatible mode is
 explicit setting applied on the next boot. Core waits for stop/restart/load completion
 continue processing the UWP main-thread callback queue rather than only sleeping.
 
+For functional effects, keep an isolated Limbo gameplay session running with a
+long `--seconds` window, `--savestate-compatible --native-overlays --audio xaudio2`
+and a menu script scheduled after the observation window. Reuse its extracted
+assets with `--reuse-run <completed-run>`; only changed runtime files are copied.
+After reviewing an actual gameplay frame, run:
+
+```powershell
+python scripts/diagnostics/menu_effects.py --run <run-directory> --gameplay-evidence <run-directory>/user/frames/<gameplay-frame>.png
+```
+
+This dispatches callbacks without physical input. It checks actual publication
+rates, GPU passes and bound samplers, captured overlay pixels/geometry, mixed PCM,
+audio reconfiguration, controller workers/waits, scheduler operations, and a
+save/move/load visual round trip. `--group` can repeat one group; run `actions`
+last because it stops emulation. Reports and captured evidence are stored in the
+run directory. The test audio mastering voice is muted after mixing, without
+changing the user's endpoint volume. Notification producer events are explicitly
+diagnostic; trophies, RPCN online actions, and other absent guest events are not
+certified. Offscreen tests do not validate packaged XAML focus or Xbox display
+synchronization. Native internal resolution scaling is unavailable and disabled
+in the menu; output Nearest, Bilinear and FSR1 scaling remain available.
+
 ## Branches
 
 - `main`: console-tested work only. Packages are published on the Releases page.

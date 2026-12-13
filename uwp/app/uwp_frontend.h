@@ -126,6 +126,7 @@ namespace uwp_frontend
 		std::vector<std::string> shown;  // what the page shows for each value
 		int current = 0;
 		bool toggle = false;  // exactly false / true: shown as a switch
+		bool enabled = true; // unsupported backend options remain visible with an explanation
 		bool in_game = false; // takes effect while a game runs (shown in the pause menu)
 		bool pause_only = false; // not on the Settings tab
 		std::string section;     // pause menu: the group heading
@@ -227,6 +228,7 @@ namespace uwp_frontend
 	bool consume_menu_close_request();
 	bool load_state(u32 slot); // Queues a validated existing save state.
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
+	std::string diagnostic_menu_catalog();
 	std::string diagnostic_pause_settings();
 #endif
 	void on_save_state_failed(std::string reason);

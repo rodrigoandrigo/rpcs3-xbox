@@ -56,6 +56,11 @@
 #include "Emu/Cell/lv2/sys_cond.h"
 #include "Emu/RSX/Core/RSXUwpOptions.h"
 #include "Emu/RSX/D3D12/D3D12RuntimeStatus.h"
+#include "Emu/RSX/D3D12/D3D12PostProcessAPI.h"
+#include "Emu/Cell/Modules/cellAudio.h"
+#include "uwp_present_policy.h"
+#include "Input/pad_thread.h"
+#include "Emu/RSX/Overlays/overlay_compile_notification.h"
 #ifdef HAVE_D3D12
 #include "Emu/RSX/D3D12/D3D12Failure.h"
 #endif
@@ -847,7 +852,7 @@ namespace
 
 	void create_callbacks()
 	{
-		g_emu_callbacks.update_emu_settings = []() {};
+		g_emu_callbacks.update_emu_settings = []() {audio::configure_audio();};
 		g_emu_callbacks.save_emu_settings = []()
 		{
 			Emulator::SaveSettings(g_cfg.to_string(), Emu.GetTitleID());
@@ -1805,6 +1810,7 @@ namespace
 		bool have_frame = false;
 		bool frame_live = false; // a frame counts as live until it has gone a second without changing
 		ID3D11Texture2D* texture = nullptr;
+		bool new_frame = false;
 	};
 
 	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st, bool new_game = false)
@@ -1857,7 +1863,7 @@ namespace
 		static auto last_new_frame = std::chrono::steady_clock::now();
 		if (upload)
 			last_new_frame = std::chrono::steady_clock::now();
-		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex};
+		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex,upload};
 	}
 
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
@@ -2270,6 +2276,7 @@ namespace
 		bool was_in_game = false;
 		u32 frames = 0;
 		HRESULT last_hr = S_OK;
+		u64 last_new_frame_time=0;
 
 		for (;;)
 		{
@@ -2293,6 +2300,11 @@ namespace
 			was_in_game = in_game;
 			g_xaml_have_frame = game.have_frame;
 			g_xaml_frame_live = game.frame_live;
+            const auto vsync=g_cfg.video.vsync.get();
+            if(vsync!=vsync_mode::full&&game.have_frame&&!game.new_frame){Sleep(1);continue;}
+            const u64 now=get_system_time();
+            const u64 frame_duration=last_new_frame_time?now-last_new_frame_time:16667;
+            if(game.new_frame)last_new_frame_time=now;
 
 			if (game.have_frame)
 			{
@@ -2305,7 +2317,7 @@ namespace
 			{
 				g.ctx->ClearRenderTargetView(g.rtv, dark);
 			}
-			const HRESULT hr_present = g.sc->Present(1, 0);
+			const HRESULT hr_present = g.sc->Present(uwp_present_policy::sync_interval(static_cast<unsigned>(vsync),frame_duration), 0);
             if(SUCCEEDED(hr_present)&&game.have_frame){++d3d12::runtime::presented;d3d12::runtime::last_presented=d3d12::runtime::now_ms();}
             if(FAILED(hr_present))record_graphics_failure(hr_present,g.dev,"xaml_present");
 			if (++frames == 1 || hr_present != last_hr)

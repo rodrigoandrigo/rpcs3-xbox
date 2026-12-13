@@ -2,6 +2,7 @@
 // emulator thread. No window activation, physical input or package installation.
 #define MENU_CHECK(condition) do {if(!(condition))throw std::runtime_error("Menu check failed: " #condition);} while(false)
 struct diagnostic_menu_action {u64 at_ms;std::string name;};
+std::shared_ptr<atomic_t<u32>> diagnostic_ppu_hint;
 std::vector<diagnostic_menu_action> diagnostic_menu_actions()
 {
     std::vector<diagnostic_menu_action> out;
@@ -26,7 +27,35 @@ template <typename Predicate> void diagnostic_menu_wait(Predicate ready,const ch
 void diagnostic_menu_action_run(const std::string& name)
 {
     sys_log.notice("MENU_TEST_BEGIN: %s",name);
-    if(name=="pause")uwp_frontend::set_paused(true);
+    if(name=="catalog")fs::write_file(g_local_dir+"menu-catalog.json",fs::rewrite,uwp_frontend::diagnostic_menu_catalog());
+    else if(name=="shader_hint_event")rsx::overlays::show_shader_compile_notification();
+    else if(name=="ppu_hint_event")diagnostic_ppu_hint=rsx::overlays::show_ppu_compile_notification();
+    else if(name=="ppu_hint_clear"){if(diagnostic_ppu_hint)*diagnostic_ppu_hint=0;diagnostic_ppu_hint.reset();}
+    else if(name=="pressure_hint_event"||name=="limiter_hint_event")
+    {
+        std::lock_guard lock(pad::g_pad_mutex);auto* thread=pad::get_pad_thread(true);MENU_CHECK(thread);
+        auto& controller=thread->GetPads()[0];MENU_CHECK(controller);
+        const bool pressure=name=="pressure_hint_event";
+        auto& index=pressure?controller->m_pressure_intensity_button_index:controller->m_analog_limiter_button_index;
+        const auto previous=index;
+        Button button;button.m_key_combos={{1}};controller->m_buttons.push_back(button);index=s32(controller->m_buttons.size()-1);
+        if(pressure)controller->get_pressure_intensity_button_active(true,0);else controller->get_analog_limiter_button_active(true,0);
+        controller->m_buttons.back().m_pressed=true;
+        if(pressure)controller->get_pressure_intensity_button_active(true,0);else controller->get_analog_limiter_button_active(true,0);
+        controller->m_buttons.back().m_pressed=false;
+        if(pressure)controller->get_pressure_intensity_button_active(true,0);else controller->get_analog_limiter_button_active(true,0);
+        index=previous;controller->m_buttons.pop_back();
+    }
+    else if(name=="canvas_4_3")MENU_CHECK(SUCCEEDED(rpcs3_core_set_d3d12_postprocess(0,1280,960)));
+    else if(name=="canvas_default")MENU_CHECK(SUCCEEDED(rpcs3_core_set_d3d12_postprocess(0,0,0)));
+    else if(name.starts_with("setting/"))
+    {
+        MENU_CHECK(Emu.IsPaused());
+        const auto split=name.find('/',8);MENU_CHECK(split!=std::string::npos);
+        uwp_frontend::set_setting(std::stoul(name.substr(8,split-8)),std::stoul(name.substr(split+1)));
+        run_main_thread_queue();
+    }
+    else if(name=="pause")uwp_frontend::set_paused(true);
     else if(name=="resume")uwp_frontend::set_paused(false);
     else if(name=="assert_paused")diagnostic_menu_wait([]{return Emu.IsPaused();},"paused");
     else if(name=="assert_running")diagnostic_menu_wait([]{return Emu.IsRunning()&&d3d12::runtime::produced>0;},"running with frames");

@@ -216,6 +216,7 @@ DWORD diagnostic_gameplay_session()
         while (sampling)
         {
             const u64 now = GetTickCount64();
+            if(fs::is_file(g_local_dir+"capture.request")){fs::remove_file(g_local_dir+"capture.request");next_capture=0;}
             if (Emu.IsRunning() && !run_start)
             {
                 run_start = now;
@@ -291,6 +292,14 @@ DWORD diagnostic_gameplay_session()
         {
             next_control_poll=now+250;
             if (fs::is_file(g_local_dir+"stop.request")) break;
+            if(fs::file request{g_local_dir+"menu.request",fs::read})
+            {
+                const std::string action=request.to_string();request.close();
+                fs::remove_file(g_local_dir+"menu.request");
+                try {diagnostic_menu_action_run(action);run_main_thread_queue();fs::write_file(g_local_dir+"menu.reply.tmp",fs::rewrite,std::string("OK\n")+action);}
+                catch(const std::exception& e){fs::write_file(g_local_dir+"menu.reply.tmp",fs::rewrite,std::string("ERROR\n")+e.what());}
+                fs::rename(g_local_dir+"menu.reply.tmp",g_local_dir+"menu.reply",true);
+            }
             if(fs::is_file(g_local_dir+"cpu-snapshot.request"))
             {
                 fs::remove_file(g_local_dir+"cpu-snapshot.request");

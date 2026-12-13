@@ -17,6 +17,12 @@ struct.pack_into('<H', data, dllchar, struct.unpack_from('<H', data, dllchar)[0]
 open(os.path.join(out, 'rpcs3_uwp.exe'), 'wb').write(data)
 
 shutil.copy(os.path.join(here, 'AppxManifest.xml'), out)
+# Native FSR1 compiles the bundled GPUOpen shaders. Keep their complete upstream
+# notices (including the shader portability header's additional MIT attribution).
+fsr_notices = os.path.join(out, 'licenses', 'FidelityFX')
+os.makedirs(fsr_notices)
+for header in ('ffx_a.h', 'ffx_fsr1.h'):
+    shutil.copy(os.path.join(src, '3rdparty', 'GPUOpen', 'include', header), fsr_notices)
 # Graphics driver (Mesa Dozen: Vulkan on D3D12) and Microsoft's DXIL signer, if given.
 for extra in os.environ.get('UWP_EXTRA_FILES', '').split(os.pathsep):
     if extra:

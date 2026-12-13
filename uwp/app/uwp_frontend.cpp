@@ -10,7 +10,7 @@
 
 #include "stdafx.h"
 #include "uwp_frontend.h"
-namespace rsx::overlays { void reset_performance_overlay(); }
+namespace rsx::overlays { void reset_performance_overlay(); void reset_debug_overlay(); }
 #include "uwp_firmware.h"
 #include "uwp_update.h"
 #include "uwp_patches.h"
@@ -31,6 +31,7 @@ namespace rsx::overlays { void reset_performance_overlay(); }
 #include "Emu/IdManager.h"
 #include "Emu/savestate_utils.hpp"
 #include "Emu/Cell/Modules/sceNpTrophy.h"
+#include "Emu/Cell/Modules/cellAudio.h"
 #include "Crypto/unpkg.h"
 #include "Utilities/Thread.h"
 #include "Utilities/File.h"
@@ -1089,6 +1090,8 @@ namespace uwp_frontend
 				persist_in_game_setting(names, value);
                 if (std::find(names.begin(),names.end(),"Performance Overlay")!=names.end())
                     rsx::overlays::reset_performance_overlay();
+                if (std::find(names.begin(),names.end(),"Audio")!=names.end())
+                    audio::configure_audio();
 			});
 		}
 
@@ -3313,6 +3316,11 @@ namespace uwp_frontend
 			v.in_game = item.pause;
 			v.pause_only = item.pause;
 			v.section = item.section;
+			if(g_cfg.video.renderer==video_renderer::d3d12&&(item.node==&g_cfg.video.resolution_scale_percent||item.node==&g_cfg.video.min_scalable_dimension))
+			{
+				v.enabled=false;
+				v.note="Native D3D12 currently renders at the game's original internal resolution. Internal resolution scaling is unavailable; output scaling remains available.";
+			}
 			return v;
 		}
 
@@ -3703,6 +3711,7 @@ namespace uwp_frontend
 		if (index >= items.size())
 			return;
 		setting_item& item = items[index];
+		if(!to_setting_view(item).enabled)return;
 		const std::vector<std::string> values = setting_values(item);
 		if (!item.node || value_index >= values.size())
 			return;
@@ -3725,6 +3734,8 @@ namespace uwp_frontend
 				item.on_change();
 			else
 				save_setting(item.node);
+			if(item.node==&g_cfg.video.debug_overlay||item.node==&g_cfg.io.pad_debug_overlay)
+				g_host.run_on_main([]{rsx::overlays::reset_debug_overlay();});
 		}
 	}
 
@@ -4029,6 +4040,21 @@ namespace uwp_frontend
         return true;
     }
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
+    std::string diagnostic_menu_catalog()
+    {
+        std::string out="["; bool first=true;
+        auto& items=xaml_settings();
+        for(u32 i=0;i<items.size();++i)
+        {
+            auto& item=items[i];if(!item.pause||!item.node)continue;
+            const auto v=to_setting_view(item);
+            if(!first)out+=",";first=false;
+            out+=fmt::format("{\"index\":%u,\"label\":\"%s\",\"section\":\"%s\",\"current\":%u,\"enabled\":%s,\"restart_only\":%s,\"values\":[",i,item.label,item.section,v.current,v.enabled?"true":"false",item.on_restart?"true":"false");
+            for(u32 n=0;n<v.values.size();++n){if(n)out+=",";out+="\""+v.values[n]+"\"";}
+            out+="]}";
+        }
+        return out+"]";
+    }
     std::string diagnostic_pause_settings()
     {
         auto copy=std::make_unique<cfg_root>();

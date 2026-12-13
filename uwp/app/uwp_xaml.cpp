@@ -1139,6 +1139,7 @@ namespace uwp_xaml
 					const auto row_el = row.as<IUIElement>();
 					if (!row_fe || !row_el)
 						continue;
+					if(const auto control=find_el<IControl>(row_fe,L"Control"))control->put_IsEnabled(s.enabled);
 
 					int64_t token = 0;
 					if (s.action)
