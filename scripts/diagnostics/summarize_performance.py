@@ -10,6 +10,8 @@ def summarize(root, start, end):
     summary = json.loads((root / 'summary.json').read_text())
     if summary.get('debugger_attached'):
         raise ValueError('Debugger runs are excluded from performance comparisons')
+    if summary.get('renderer_matches_request') is False:
+        raise ValueError('Renderer does not match the requested backend')
     with (root / 'user/samples.csv').open() as stream:
         rows = list(csv.DictReader(stream))
     selected = [r for r in rows if start <= float(r['running_seconds']) <= end]
@@ -30,9 +32,20 @@ def summarize(root, start, end):
     start_file = root / 'user/running-start-ms'
     if timing_file.exists() and start_file.exists():
         start_tick = int(start_file.read_text())
+        malformed = 0
+        intervals = []
         with timing_file.open() as stream:
-            intervals = sorted(float(r['interval_us'])/1000 for r in csv.DictReader(stream)
-                if start <= (int(r['tick_ms'])-start_tick)/1000 <= end and float(r['interval_us']) > 0)
+            for row in csv.DictReader(stream):
+                try:
+                    tick = int(row['tick_ms'])
+                    duration = float(row['interval_us'])
+                except (ValueError, TypeError, KeyError):
+                    malformed += 1
+                    continue
+                if start <= (tick-start_tick)/1000 <= end and duration > 0:
+                    intervals.append(duration/1000)
+        intervals.sort()
+        result['malformed_frame_timing_rows'] = malformed
         if intervals:
             percentile = lambda p: intervals[min(len(intervals)-1, int((len(intervals)-1)*p))]
             worst = intervals[-max(1, (len(intervals)+99)//100):]
@@ -43,7 +56,7 @@ def summarize(root, start, end):
                 intervals_over_50ms=sum(v>50 for v in intervals),
                 intervals_within_58fps_budget_percent=round(100*sum(v<=1000/58 for v in intervals)/len(intervals),2),
                 intervals_within_60fps_budget_percent=round(100*sum(v<=1000/60 for v in intervals)/len(intervals),2))
-            healthy = result['clean_exit'] and not summary.get('renderer_errors') and not summary.get('failure')
+            healthy = not malformed and result['clean_exit'] and not summary.get('renderer_errors') and not summary.get('failure')
             result['stable_near_60'] = bool(healthy and result['mean_fps'] >= 58 and percentile(.95) <= 18.5 and
                 percentile(.99) <= 25 and result['frame_stability']['one_percent_low_fps'] >= 50)
             result['stable_near_60_criteria'] = 'mean >=58 FPS; p95 <=18.5ms; p99 <=25ms; 1% low >=50 FPS. Requires independent visual gameplay review.'

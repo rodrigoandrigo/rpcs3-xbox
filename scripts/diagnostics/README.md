@@ -192,3 +192,18 @@ menus, videos e compilacao inicial ficam fora da janela medida.
 LLVM (600 segundos por padrao, ate 7200). Isso nao prolonga a janela medida
 apos `Emu.IsRunning`. Para jogos grandes, use por exemplo 1800 e reaproveite
 o cache somente depois de a execucao anterior terminar.
+
+
+Ground Zeroes renderer comparisons (native Windows component, no installation):
+use gameplay.py with a user-supplied firmware/PKG/RAP and the same warm Continue
+profile. ground-zeroes-perf-pad.txt uses only the private virtual controller.
+Review captures before choosing a gameplay interval; the mission-start prompt
+is not gameplay. Run performance_report.py --run RUN --phase gameplay --start S
+--end E. It includes the existing summarize_performance.py per-frame p95/p99
+and 1-percent-low criteria, and labels one-second sample percentiles separately.
+
+--vertex-upload auto chooses the fenced direct-upload raw vertex path on UMA
+and the device-local copy path on discrete GPUs. direct/copy are diagnostic A/B
+overrides. Capture images and renderer errors must be checked with either path.
+A warm-cache run avoids an unnecessary first copy of the old cache subtree;
+asset hashes are memoized only within a process using path/size/mtime identity.

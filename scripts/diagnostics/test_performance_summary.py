@@ -35,9 +35,22 @@ class PerformanceSummaryTests(unittest.TestCase):
         report=summarize(self.root,65,115)
         self.assertFalse(report['stable_near_60'])
         self.assertEqual(report['frame_stability']['intervals_over_50ms'],1)
+    def test_corrupt_timing_cannot_pass_stability(self):
+        self.samples([[65,1,30,30],[66,1,30,30]])
+        (self.root/'user/running-start-ms').write_text('1000')
+        timing=self.root/'user/frame-times.csv'
+        timing.write_text('tick_ms,frame,interval_us\n66000,1,33333\n66033,2,33333\n,3,33333\n')
+        report=summarize(self.root,65,115)
+        self.assertEqual(report['malformed_frame_timing_rows'],1)
+        self.assertEqual(report['frame_stability']['frames'],2)
+        self.assertFalse(report['stable_near_30'])
+
     def test_debugger_excluded(self):
         (self.root/'summary.json').write_text(json.dumps({'debugger_attached':True}))
         with self.assertRaises(ValueError): summarize(self.root,65,115)
+    def test_wrong_renderer_excluded(self):
+        (self.root/'summary.json').write_text(json.dumps({'renderer_matches_request':False}))
+        with self.assertRaisesRegex(ValueError,'requested backend'): summarize(self.root,65,115)
     def test_thirty_fps_tail_threshold(self):
         self.samples([[65,1,30,30],[66,1,30,30]])
         (self.root/'user/running-start-ms').write_text('1000')
