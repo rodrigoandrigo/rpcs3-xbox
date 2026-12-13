@@ -1,0 +1,6 @@
+# Private virtual pad. Warm Continue profile. Confirm phases in captured frames.
+20 start 300
+40 cross 300
+70 cross 300
+repeat 110 285 15 cross 150
+340 move_up 1000

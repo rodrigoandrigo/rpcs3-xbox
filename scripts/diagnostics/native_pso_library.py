@@ -76,7 +76,7 @@ def main():
         preflight=json.loads(preflight_file.read_text()) if preflight_file.exists() else {}
         additional_ok=(support.get('result')=='PASS' and len(support.get('formats',[]))==27 and preflight.get('rejected')==12 and bool(preflight.get('validation_error')))
         resource_ok = (additional_ok and planes_ok and resource.get('supported') and resource.get('corrected', 0) >= 2 and resource.get('redundant', 0) >= 1 and
-                       'PORTABLE_TEXTURE_FORMATS_PASS' in log and 'RESOURCE_TRANSITIONS_PASS' in log and 'RESOURCE_STATE_PREFLIGHT_PASS' in log and 'TEXTURE_FORMAT_SUPPORT_PASS' in log)
+                       'PORTABLE_TEXTURE_FORMATS_PASS' in log and 'RESOURCE_TRANSITIONS_PASS' in log and 'FEEDBACK_SNAPSHOT_CACHE_PASS' in log and 'IMMUTABLE_RESOURCE_METADATA_PASS' in log and 'SAMPLER_BANK_REUSE_PASS' in log and 'DIRECT_VERTEX_STREAM_PASS' in log and 'TRACE_BUDGET_PASS' in log and 'RESOURCE_STATE_PREFLIGHT_PASS' in log and 'TEXTURE_FORMAT_SUPPORT_PASS' in log)
         passed = (resource_ok and snapshots_ok and failure_ok and diagnostic.get('diagnosis') == 'presenting' and diagnostic.get('output_width') == 1920 and process['exit_code'] == 0 and not process['timed_out'] and
                   result_file.exists() and result_file.read_text().strip() == 'PASS' and
                   (user / 'session.done').is_file() and
