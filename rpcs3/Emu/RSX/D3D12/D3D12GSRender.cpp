@@ -423,15 +423,18 @@ void D3D12GSRender::on_init()
 		//Init must have failed
 		fmt::throw_exception("No D3D12 device was created");
 	}
-	// Enables the common decoder's call into release_GCM_label. That hook
-	// fences the GPU, then returns false so the core performs the guest write.
-	m_config.supports_host_gpu_labels = true;
+	// Match the common renderer setting. The conservative host-label fallback
+	// drains the GPU before the CPU write and must not be forced on every guest
+	// semaphore when host labels are disabled (the default on GL and Vulkan).
+	m_config.supports_host_gpu_labels = !!g_cfg.video.host_label_synchronization;
 	m_config.supports_hw_a2c = true;
 	m_config.supports_hw_msaa = true;
 }
 
 bool D3D12GSRender::release_GCM_label(u32, u32, u32)
 {
+	if (!m_config.supports_host_gpu_labels)
+		return false;
 	// Complete GPU work before the common processor writes the guest label.
 	copy_render_target_to_dma_location();
 	auto& storage = get_current_resource_storage();
@@ -1878,13 +1881,22 @@ void D3D12GSRender::synchronize_surface_memory(u32 address, u32 length, bool wri
 {
     d3d12::profile::scope profiling(d3d12::profile::coherence);
 	ensure(m_ctx->rsxthr->is_current_thread() || m_ctx->rsxthr->is_stopped());
-    if(write){m_feedback_snapshots.clear(); m_depth_aliases.clear(); m_half_aliases.clear(); m_volume_aliases.clear();}
 	const auto keys = m_guest_pages.surface_hits(address, length);
 	for (const u64 key : keys)
 	{
 		auto found = m_watched_surfaces.find(key);
 		if (found == m_watched_surfaces.end()) continue;
 		auto& record = found->second;
+        // Only conversions of this GPU surface can change. CPU writes to
+        // unrelated textures/guest RAM must not discard all live conversions.
+        // Keep immutable allocations available for regeneration after a hit.
+        if (write)
+        {
+            m_feedback_snapshots.invalidate(record.resource.Get());
+            m_depth_aliases.invalidate(record.resource.Get());
+            m_half_aliases.invalidate(record.resource.Get());
+            m_volume_aliases.invalidate(record.resource.Get());
+        }
 		const auto desc = record.resource->GetDesc();
 		const u32 rows = desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
 		if (record.dirty)
@@ -1898,13 +1910,13 @@ void D3D12GSRender::synchronize_surface_memory(u32 address, u32 length, bool wri
 			if (record.is_depth)
 			{
 				auto planes = rsx::download_depth_surface(record.resource.Get(), record.depth, m_device.Get(),
-					m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), state, m_active_sample_pattern);
+					m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), state, m_active_sample_pattern, &m_sample_pipeline_cache);
 				if (!planes[1].empty())
 					for (usz i = 0; i < planes[1].size(); ++i) planes[0][i * 4 + 3] = planes[1][i];
 				bytes = std::move(planes[0]);
 			}
 			else bytes = rsx::download_color_surface(record.resource.Get(), record.color, m_device.Get(),
-				m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), state, m_active_sample_pattern);
+				m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), state, m_active_sample_pattern, &m_sample_pipeline_cache);
 			ensure(rows && bytes.size() % rows == 0);
 			const usz row_bytes = bytes.size() / rows;
 			ensure(row_bytes <= record.pitch);
