@@ -7,9 +7,15 @@
 #include "Emu/RSX/D3D12/D3D12TexelConversion.h"
 #include "Emu/RSX/D3D12/D3D12TextureRemap.h"
 #include "Emu/RSX/D3D12/D3D12Packing.h"
+#include "Emu/RSX/D3D12/D3D12ByteOrder.h"
 #include "Emu/RSX/D3D12/D3D12SamplerLod.h"
 #include "Emu/RSX/D3D12/D3D12DisplayTransfer.h"
+#include "Emu/RSX/D3D12/D3D12SamplerBank.h"
+#include "Emu/RSX/D3D12/D3D12FormatAlias.h"
+#include "Emu/RSX/Program/ShaderFunction.h"
+#include "Emu/RSX/Program/ShaderFunctionExpressions.h"
 #include <bit>
+#include <chrono>
 #include "Emu/RSX/D3D12/d3dx12.h"
 #include <cmath>
 #include <algorithm>
@@ -22,10 +28,39 @@ using Microsoft::WRL::ComPtr;
 
 static float gamma_decode(float v) {return v>.04045f?std::pow((v+.055f)/1.055f,2.4f):v/12.92f;}
 static float gamma_encode(float v) {return std::clamp(v<.0031308f?v*12.92f:1.055f*std::pow(v,1.f/2.4f)-.055f,0.f,1.f);}
+__declspec(noinline) static void reverse_reference(std::byte* data,size_t length,size_t component)
+{for(size_t offset=0;offset<length;offset+=component)std::reverse(data+offset,data+offset+component);}
 
 int main(int argc,char** argv)
 {
  try {
+  unsigned byte_cases=0;
+  for(size_t component:{1u,2u,4u,8u})for(size_t count:{0u,1u,3u,7u,8u,9u,17u,257u,737280u})for(size_t alignment:{0u,1u,3u,15u})
+  {
+   const size_t length=count*component;
+   std::vector<std::byte> actual(length+alignment+19),expected;
+   for(size_t i=0;i<actual.size();++i)actual[i]=std::byte((i*73u+(i>>8))&255u);
+   expected=actual;
+   for(size_t i=0;i<length;i+=component)std::reverse(expected.begin()+alignment+i,expected.begin()+alignment+i+component);
+   d3d12::reverse_components(actual.data()+alignment,length,component);
+   if(actual!=expected)throw std::runtime_error("Readback byte order or guard mismatch");
+   ++byte_cases;
+  }
+  bool invalid=false;try{d3d12::reverse_components(nullptr,3,2);}catch(const std::invalid_argument&){invalid=true;}
+  if(!invalid)throw std::runtime_error("Invalid readback range accepted");
+  std::printf("D3D12_READBACK_BYTE_ORDER_PASS cases=%u unaligned=pass guards=pass\n",byte_cases);
+  if(argc>1&&std::string(argv[1])=="--byte-order-benchmark")
+  {
+   std::vector<std::byte> bytes(1024*720*4);for(size_t i=0;i<bytes.size();++i)bytes[i]=std::byte(i&255);
+   for(size_t component:{2u,4u})
+   {
+    auto measure=[&](bool optimized){const auto start=std::chrono::steady_clock::now();for(unsigned i=0;i<64;++i){if(optimized)d3d12::reverse_components(bytes.data(),bytes.size(),component);else reverse_reference(bytes.data(),bytes.size(),component);}return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()/64;};
+    measure(true);measure(false);const double before=measure(false),after=measure(true);
+    std::printf("READBACK_BYTE_ORDER_BENCH component=%zu bytes=%zu before_ms=%.6f after_ms=%.6f speedup=%.3f\n",component,bytes.size(),before,after,before/after);
+   }
+   return 0;
+  }
+  ComPtr<ID3D12Debug> validation;const bool debug=SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&validation)));if(debug)validation->EnableDebugLayer();
   auto [device,queue]=d3d12::create_uwp_device();
   ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> commands;
   winrt::check_hresult(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)));
@@ -49,7 +84,13 @@ float4 legacy_half(float4 v){if(!isnan(v.x)&&!isinf(v.x))v.x=clamp(v.x,-65504.,6
 uint legacy_pack(float4 v){uint4 b=(uint4)round(clamp(v,-1.,1.)*255.);return (b.x<<24)|(b.y<<16)|(b.z<<8)|b.z;}
 #define packUnorm4x8 legacy_pack
 )";
-  const std::string shader=std::string(d3d12::conditional_select)+std::string(d3d12::fragment_color_conversion)+packing+
+  const std::array math_ops{FUNCTION::DP2,FUNCTION::DP2A,FUNCTION::DP3,FUNCTION::DP3_PRECISE,FUNCTION::DP4,FUNCTION::DPH,FUNCTION::SFL,FUNCTION::STR,FUNCTION::FRACT,FUNCTION::REFL};
+  std::string shared_math="float4 common_math(float4 a,uint index){float4 b=float4(-.5,.25,2.,1.);float4 c=float4(.75,0.,0.,0.);switch(index){";
+  for(UINT index=0;index<math_ops.size();++index){auto expression=*rsx::common_math_expression(math_ops[index],true);
+   for(const auto& [from,to]:{std::pair{"$0","a"},{"$1","b"},{"$2","c"}}){size_t offset;while((offset=expression.find(from))!=std::string::npos)expression.replace(offset,2,to);}
+   shared_math+="case "+std::to_string(index)+":return "+d3d12::cast_single_argument_vectors(expression)+";";
+  }shared_math+="default:return 0.;}}\n";
+  const std::string shader=std::string(d3d12::float_multiply_add)+shared_math+std::string(d3d12::conditional_select)+std::string(d3d12::fragment_color_conversion)+packing+
    "Texture2D<float4> sampled:register(t0); SamplerState sample_state:register(s0);\nstatic float4 texture_parameters[48];\n"+((argc>1&&std::string(argv[1])=="--unpatched")?std::string(R"(
 void _enable_texture_expand(uint index) {}
 void _disable_texture_expand() {}
@@ -67,6 +108,7 @@ float4 ps():SV_Target0 {
  return value;
 }
 uint4 ps_pack():SV_Target0 {
+ if(mode>=100)return asuint(common_math(color,mode-100));
  if(mode==12)return asuint(rsx_half_round(color));
  if(mode==4)return uint4(packUnorm4x8(color),0,0,0);
  if(mode==5)return uint4(packSnorm4x8(color),0,0,0);
@@ -103,17 +145,28 @@ uint4 ps_pack():SV_Target0 {
   device->CreateRenderTargetView(source.Get(),&mip_rtv,mip_view);
   D3D12_DESCRIPTOR_HEAP_DESC sampler_hd{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,1,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   ComPtr<ID3D12DescriptorHeap> sampler_heap;winrt::check_hresult(device->CreateDescriptorHeap(&sampler_hd,IID_PPV_ARGS(&sampler_heap)));
+  D3D12_DESCRIPTOR_HEAP_DESC cache_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,64};
+  ComPtr<ID3D12DescriptorHeap> cached_views,cached_samplers;winrt::check_hresult(device->CreateDescriptorHeap(&cache_desc,IID_PPV_ARGS(&cached_views)));
+  cache_desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;winrt::check_hresult(device->CreateDescriptorHeap(&cache_desc,IID_PPV_ARGS(&cached_samplers)));
+  d3d12::cpu_descriptor_cache descriptor_cache;descriptor_cache.init(cached_views.Get(),cached_samplers.Get(),0);
   struct input {float color[4];UINT control,mode,remap,unused;};unsigned cases=0;
   auto check=[&](input data,UINT mapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING){
    winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
    if(!cases){const float original[]{.1f,.5f,.75f,1.f};commands->ClearRenderTargetView(source_view,original,0,nullptr);const float other[]{.8f,.2f,.3f,1.f};commands->ClearRenderTargetView(mip_view,other,0,nullptr);
     auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);commands->ResourceBarrier(1,&barrier);}
    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=desc.Format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Texture2D.MipLevels=2;srv.Shader4ComponentMapping=mapping;
-   device->CreateShaderResourceView(source.Get(),&srv,srv_heap->GetCPUDescriptorHandleForHeapStart());
+   descriptor_cache.write_view(device.Get(),source.Get(),srv,srv_heap->GetCPUDescriptorHandleForHeapStart());
    D3D12_SAMPLER_DESC sampler{};sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;sampler.MaxAnisotropy=1;sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
-   d3d12::configure_sampler_lod(sampler,data.unused!=0,2,0,15,0);
+   if(data.unused>>8){sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_LINEAR;sampler.MaxAnisotropy=data.unused>>8;d3d12::configure_sampler_anisotropy(sampler);
+    if(sampler.Filter!=D3D12_FILTER_ANISOTROPIC||sampler.MaxAnisotropy!=(std::min)(data.unused>>8,16u))throw std::runtime_error("Anisotropic filter not selected");}
+   d3d12::configure_sampler_lod(sampler,(data.unused&1)!=0,2,0,15,0);
+   const auto regular_filter=sampler.Filter;
+   sampler.Filter=d3d12::configure_sampler_comparison(sampler.Filter,true);
+   if(D3D12_DECODE_FILTER_REDUCTION(sampler.Filter)!=D3D12_FILTER_REDUCTION_TYPE_COMPARISON)throw std::runtime_error("Comparison sampler enable failed");
+   sampler.Filter=d3d12::configure_sampler_comparison(sampler.Filter,false);
+   if(sampler.Filter!=regular_filter)throw std::runtime_error("Stale comparison filter after shader switch");
    if(argc>1&&std::string(argv[1])=="--unpatched-lod")sampler.MaxLOD=15;
-   device->CreateSampler(&sampler,sampler_heap->GetCPUDescriptorHandleForHeapStart());
+   descriptor_cache.write_sampler(device.Get(),sampler,sampler_heap->GetCPUDescriptorHandleForHeapStart());
    ID3D12DescriptorHeap* descriptors[]{srv_heap.Get(),sampler_heap.Get()};commands->SetDescriptorHeaps(2,descriptors);
    const float clear[]{-.25f,-.25f,-.25f,-.25f};commands->ClearRenderTargetView(view,clear,0,nullptr);
    commands->SetGraphicsRootSignature(root.Get());commands->SetGraphicsRoot32BitConstants(0,8,&data,0);commands->SetPipelineState(pipeline.Get());
@@ -163,6 +216,15 @@ uint4 ps_pack():SV_Target0 {
    check({{second?.8f:.1f,second?.2f:.5f,second?.3f:.75f,1.f},0,13,std::bit_cast<UINT>(lod),mipmapped});
   }
   std::printf("D3D12_SAMPLER_LOD_PASS cases=6\n");
+  for(UINT level:{2u,4u,8u,16u,32u})check({{.1f,.5f,.75f,1.f},0,13,0,level<<8});
+  for(auto filter:{D3D12_FILTER_MIN_MAG_MIP_POINT,D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR}){
+   D3D12_SAMPLER_DESC sampler{};sampler.Filter=filter;sampler.MaxAnisotropy=8;d3d12::configure_sampler_anisotropy(sampler);
+   const auto expected=filter==D3D12_FILTER_MIN_MAG_MIP_POINT?filter:D3D12_FILTER_COMPARISON_ANISOTROPIC;
+   if(sampler.Filter!=expected)throw std::runtime_error("Point/comparison filter semantics changed");
+  }
+  std::printf("D3D12_ANISOTROPY_PASS gpu_cases=5\n");
+  if(descriptor_cache.view_hits<100||descriptor_cache.sampler_hits<100)throw std::runtime_error("Descriptor reuse did not occur");
+  std::printf("D3D12_DESCRIPTOR_CACHE_PASS views=%llu samplers=%llu\n",descriptor_cache.view_hits,descriptor_cache.sampler_hits);
   ComPtr<ID3DBlob> packed_ps;compile("ps_pack","ps_5_0",packed_ps);
   pd.PS={packed_ps->GetBufferPointer(),packed_ps->GetBufferSize()};pd.RTVFormats[0]=DXGI_FORMAT_R32G32B32A32_UINT;
   ComPtr<ID3D12PipelineState> packed_pipeline;winrt::check_hresult(device->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&packed_pipeline)));
@@ -215,8 +277,47 @@ uint4 ps_pack():SV_Target0 {
    ++display_cases;
   }
   std::printf("D3D12_OPAQUE_DISPLAY_PASS cases=%u RGB unchanged, alpha independent of guest opacity\n",display_cases);
-  std::printf("D3D12_PACKING_PASS cases=%u\n",packing_cases);
-  std::printf("D3D12_TEXEL_CONVERSION_PASS cases=%u\n",cases);return 0;
+  device->CreateRenderTargetView(packed_image.Get(),nullptr,source_view);
+  const UINT packing_only_cases=packing_cases;
+  for(UINT op=0;op<math_ops.size();++op)for(UINT trial=0;trial<8;++trial){
+   input data{{float(int(trial)-4)*.25f,-.5f,.75f,1.f},0,100+op,0,0};const auto* a=data.color;
+   const float dot2=a[0]*-.5f+a[1]*.25f,dot3=dot2+a[2]*2.f,dot4=dot3+a[3];
+   std::array<UINT,4> expected{};const float n[]{-.5f,.25f,2.f,1.f};
+   for(UINT lane=0;lane<4;++lane){float value=op==0?dot2:op==1?dot2+.75f:op==2||op==3?dot3:op==4?dot4:op==5?dot3+1.f:op==6?0.f:op==7?1.f:op==8?a[lane]-std::floor(a[lane]):a[lane]-2.f*dot4*n[lane];expected[lane]=std::bit_cast<UINT>(value);}
+   check_packing(data,expected,false);
+  }
+  std::printf("D3D12_SHARED_SHADER_MATH_PASS cases=80\n");
+  std::printf("D3D12_PACKING_PASS cases=%u\n",packing_only_cases);
+  // Endian conversion uses the same immutable upload ring contract as textures.
+  d3d12::alias_pipelines aliases;ComPtr<ID3D12Resource> scratch;
+  std::vector<ComPtr<ID3D12Resource>> retained;
+  auto raw_desc=CD3DX12_RESOURCE_DESC::Buffer(1024);CD3DX12_HEAP_PROPERTIES upload_heap(D3D12_HEAP_TYPE_UPLOAD);
+  ComPtr<ID3D12Resource> raw;winrt::check_hresult(device->CreateCommittedResource(&upload_heap,D3D12_HEAP_FLAG_NONE,&raw_desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&raw)));
+  UINT* mapped=nullptr;D3D12_RANGE none{0,0};winrt::check_hresult(raw->Map(0,&none,reinterpret_cast<void**>(&mapped)));
+  std::array<UINT,256> pattern{};for(UINT i=0;i<256;++i)mapped[i]=pattern[i]=0x12345678u+i*0x01234567u;raw->Unmap(0,nullptr);
+  const auto converted_desc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_UINT,2,2,1,1);
+  for(UINT element:{2u,4u}){
+   ComPtr<ID3D12Resource> converted;winrt::check_hresult(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&converted_desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&converted)));
+   winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+   d3d12::swap_texture_upload(device.Get(),commands.Get(),raw.Get(),0,element==2?512:1024,element,scratch,aliases,[&](auto old){retained.push_back(std::move(old));});
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{0,{converted_desc.Format,2,2,1,256}};
+   const auto target=CD3DX12_TEXTURE_COPY_LOCATION(converted.Get(),0);const auto source=CD3DX12_TEXTURE_COPY_LOCATION(scratch.Get(),footprint);
+   commands->CopyTextureRegion(&target,0,0,0,&source,nullptr);
+   d3d12::alias_transition(commands.Get(),scratch.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+   const auto result=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),converted.Get(),D3D12_RESOURCE_STATE_COPY_DEST,0);
+   for(UINT y=0;y<2;++y)for(UINT x=0;x<8;++x){const UINT v=pattern[y*64+x];
+    const UINT expected=element==2?((v&0x00ff00ffu)<<8)|((v&0xff00ff00u)>>8):_byteswap_ulong(v);
+    UINT actual;std::memcpy(&actual,result.bytes.data()+(y*8+x)*4,4);if(actual!=expected)throw std::runtime_error("GPU upload byte conversion mismatch");}
+  }
+  if(retained.size()!=1)throw std::runtime_error("Upload scratch growth did not retain old allocation");
+  std::printf("D3D12_UPLOAD_COMPUTE_PASS cases=2 growth_retained=1\n");
+
+  ComPtr<ID3D12InfoQueue> messages;if(SUCCEEDED(device.As(&messages))){
+   for(UINT64 i=0;i<messages->GetNumStoredMessagesAllowedByRetrievalFilter();++i){SIZE_T size=0;messages->GetMessage(i,nullptr,&size);std::vector<std::byte> bytes(size);auto* message=reinterpret_cast<D3D12_MESSAGE*>(bytes.data());winrt::check_hresult(messages->GetMessage(i,message,&size));
+    if(message->Severity==D3D12_MESSAGE_SEVERITY_ERROR||message->Severity==D3D12_MESSAGE_SEVERITY_CORRUPTION){std::fprintf(stderr,"%s\n",message->pDescription);throw std::runtime_error("GPU validation error");}
+   }
+  }
+  std::printf("D3D12_TEXEL_CONVERSION_PASS cases=%u debug=%u\n",cases,debug);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
 

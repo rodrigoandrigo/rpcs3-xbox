@@ -2,6 +2,8 @@
 #include <map>
 #include <cstdio>
 #include <stdexcept>
+#include <random>
+#include <array>
 int main()
 {
     using P = d3d12::guest_protection;
@@ -30,5 +32,34 @@ int main()
     require(memory[0x2000] == P::writable && memory[0x3000] == P::writable && memory[0x5000] == P::readonly);
     pages.clear();
     for (const auto& [address, mode] : memory) require(mode == P::writable);
+    // Differential oracle: randomized watch relocation, replacement, removal
+    // and clear must match a simple per-page strongest-protection model.
+    std::array<P, 64> actual{};
+    struct watch { unsigned address=0, size=0; P mode=P::writable; bool present=false; };
+    std::array<watch, 32> reference{};
+    d3d12::guest_pages random_pages([&](unsigned address, unsigned long long bytes, P mode)
+    {
+        for (unsigned long long offset=0; offset<bytes; offset+=4096) actual[(address+offset)/4096]=mode;
+    });
+    std::mt19937 generator(0x12345678);
+    for (unsigned iteration=0; iteration<4000; ++iteration)
+    {
+        const unsigned key=generator()%reference.size();
+        if (iteration%101==0) { random_pages.clear(); reference={}; }
+        else if (generator()%3==0) { random_pages.remove(key); reference[key].present=false; }
+        else
+        {
+            auto& w=reference[key];w.address=generator()%(63*4096);w.size=1+generator()%(64*4096-w.address);
+            w.mode=P(generator()%3);w.present=true;
+            random_pages.set(key,w.address,w.size,w.mode,key%2==0);
+        }
+        for (unsigned page=0;page<64;++page)
+        {
+            P expected=P::writable;
+            for(const auto& w:reference) if(w.present && (w.address&~4095u)<(page+1)*4096 &&
+                ((w.address+w.size+4095u)&~4095u)>page*4096 && unsigned(w.mode)>unsigned(expected)) expected=w.mode;
+            require(actual[page]==expected);
+        }
+    }
     std::puts("D3D12_GUEST_PAGES_PASS batching=1024 overlap=preserved idempotent=pass relocation=pass");
 }
