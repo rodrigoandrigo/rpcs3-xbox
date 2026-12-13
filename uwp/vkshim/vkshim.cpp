@@ -52,6 +52,15 @@ namespace
 	}
 }
 
+// Referenced only by the uninstalled diagnostic executable. The caller owns
+// the preloaded module for the full session; normal UWP activation uses Dozen.
+extern "C" bool uwp_vkshim_bind_diagnostic_driver(HMODULE module)
+{
+    if (g_gipa || !module) return false;
+    g_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(module,"vk_icdGetInstanceProcAddr"));
+    return g_gipa != nullptr;
+}
+
 extern "C"
 {
 	VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name)
