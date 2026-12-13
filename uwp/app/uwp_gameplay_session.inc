@@ -60,7 +60,7 @@ DWORD diagnostic_gameplay_session()
     const auto spec = [](const char* name) { return fmt::trim(fs::file(g_local_dir + name).to_string(), " \t\r\n"); };
     const std::string firmware = spec("firmware.path");
     const std::string package = spec("game.path");
-    sys_log.always()("DIAGNOSTIC: isolated D3D12 session, no XAML, physical input or telemetry");
+    sys_log.always()("DIAGNOSTIC: isolated renderer session, no XAML, physical input or telemetry");
     if (!fs::is_file(g_local_dir + "firmware.ready"))
     {
         uwp_firmware::progress progress;
@@ -91,6 +91,12 @@ DWORD diagnostic_gameplay_session()
     fs::write_file(g_local_dir + "title.txt", fs::rewrite, title_id + "\n" + title);
     if (fs::is_file(g_local_dir + "boot.path")) target = spec("boot.path");
     g_cfg.video.renderer.set(video_renderer::d3d12);
+    std::string backend_name="d3d12";
+#ifdef HAVE_VULKAN
+    if(fs::is_file(g_local_dir+"vulkan_renderer")){g_cfg.video.renderer.set(video_renderer::vulkan);backend_name="vulkan";}
+#endif
+    if(fs::is_file(g_local_dir+"null_renderer")){g_cfg.video.renderer.set(video_renderer::null);backend_name="null";}
+    fs::write_file(g_local_dir+"renderer.backend",fs::rewrite,backend_name);
     g_cfg.video.debug_output.set(fs::is_file(g_local_dir + "gpu_debug"));
     g_cfg.video.log_programs.set(fs::is_file(g_local_dir + "dump_shaders"));
     if (g_cfg.video.log_programs) fs::create_path(fs::get_cache_dir()+"shaderlog/");
@@ -98,6 +104,15 @@ DWORD diagnostic_gameplay_session()
     g_cfg.net.net_active.set(np_internet_status::disabled);
     g_cfg.video.perf_overlay.enabled.set(fs::is_file(g_local_dir+"native-overlays"));
     g_cfg.core.llvm_threads.set(4);
+    if(fs::is_file(g_local_dir+"spu-block-size"))
+    {
+        const auto size=spec("spu-block-size");
+        if(size=="safe")g_cfg.core.spu_block_size.set(spu_block_size_type::safe);
+        else if(size=="mega")g_cfg.core.spu_block_size.set(spu_block_size_type::mega);
+        else if(size=="giga")g_cfg.core.spu_block_size.set(spu_block_size_type::giga);
+        else return 26;
+    }
+    fs::write_file(g_local_dir+"spu-block-size.actual",fs::rewrite,fmt::format("%s",g_cfg.core.spu_block_size.get()));
     if(fs::is_file(g_local_dir+"savestate-compatible"))g_cfg.savestate.compatible_mode.set(true);
     g_cfg.core.libraries_control.set_set({});
     Emulator::SaveSettings(g_cfg.to_string(), {});

@@ -19,6 +19,8 @@
 #include "uwp_compile_screen.h"
 #include "Emu/RSX/D3D12/D3D12MemoryHelpers.h"
 #include "Emu/RSX/D3D12/D3D12TextureUpload.h"
+#include "Emu/RSX/D3D12/D3D12SamplerBank.h"
+#include "Emu/RSX/D3D12/D3D12FeedbackCache.h"
 #include "Emu/RSX/D3D12/D3D12TextureConversion.h"
 #include "Emu/RSX/D3D12/D3D12Formats.h"
 #include "Emu/RSX/D3D12/D3D12ResourceStates.h"
@@ -209,7 +211,9 @@ namespace
 			g_frame_height = height;
 			++g_frame_serial;
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
-            static thread_local FILE* frame_times = []() -> FILE*
+            // Shared by all frame producers under g_frame_mutex. Per-thread
+            // writers reopening the same path can overwrite buffered rows.
+            static FILE* frame_times = []() -> FILE*
             {
                 const char* root = std::getenv("RPCS3_XBOX_TEST_ROOT");
                 if (!root) return nullptr;
@@ -221,7 +225,7 @@ namespace
                 }
                 return file;
             }();
-            static thread_local auto last_present = std::chrono::steady_clock::now();
+            static auto last_present = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
             if (frame_times)
             {

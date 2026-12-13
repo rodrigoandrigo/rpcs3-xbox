@@ -49,6 +49,28 @@ DWORD diagnostic_pipeline_library_check()
             storage.close("regression_final");storage.release();
             sys_log.success("COMMAND_LIST_OWNERSHIP_PASS: 32 distinct queued lists; fenced retirement and allocator reset");
         }
+        {
+            ensure(validation_available);
+            resource_storage sampled;sampled.init(device.Get());sampled.reset();
+            sampled.close("guest_present");
+            const auto normal=d3d12::runtime::command_trace_json();
+            ensure(normal.find("\"capture_context\":\"guest_present\"")!=std::string::npos);
+            sampled.release();
+            resource_storage rejected;rejected.init(device.Get());rejected.reset();
+            // SDK negative control bypasses renderer preflight, but is never submitted.
+            D3D12_RESOURCE_BARRIER invalid{};invalid.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            invalid.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;invalid.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            rejected.command_list->ResourceBarrier(1,&invalid);
+            rejected.trace.note("ForcedCloseFailure",0x43);
+            const HRESULT rejected_result=rejected.command_list->Close();
+            ensure(rejected_result==E_INVALIDARG);
+            fs::write_file(g_local_dir+"trace-budget-regression.json",fs::rewrite,"{\"sampled\":"+normal+",\"sdk_rejected_hresult\":"+std::to_string(static_cast<UINT>(rejected_result))+"}");
+            rejected.release();
+            ComPtr<ID3D12InfoQueue> queue_messages;if(SUCCEEDED(device.As(&queue_messages)))queue_messages->ClearStoredMessages();
+            d3d12::runtime::begin_session();
+            sys_log.success("TRACE_BUDGET_PASS: presentation snapshot captured; SDK negative control rejects invalid list without GPU submission");
+        }
+#include "uwp_direct_vertex_check.inc"
 #include "uwp_texture_state_check.inc"
         D3D12_ROOT_SIGNATURE_DESC rd{};
         ComPtr<ID3DBlob> serialized,errors,vs,ps;
