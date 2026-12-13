@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "sys_event.h"
+#include "Utilities/RuntimeMenuProbe.h"
 
 #include "Emu/IdManager.h"
 #include "Emu/IPC.h"
@@ -598,10 +599,12 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 
 	if (const u64 wakeup_time = std::exchange(ppu.event_wakeup_time, 0))
 	{
+        const u64 probe_begin=menu_probe::enabled()?get_system_time():0;
 		if (const u64 current = get_system_time(); current < wakeup_time)
 		{
 			thread_ctrl::wait_for_accurate(wakeup_time - current);
 		}
+        if(probe_begin)menu_probe::emit("ppu_event_wait",fmt::format("{\"initial_remaining_us\":%llu,\"elapsed_us\":%llu}",wakeup_time>probe_begin?wakeup_time-probe_begin:0,get_system_time()-probe_begin));
 	}
 
 	return not_an_error(ppu.gpr[3]);

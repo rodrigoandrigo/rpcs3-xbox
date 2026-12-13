@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "pad_thread.h"
+#include "Utilities/RuntimeMenuProbe.h"
 #include "product_info.h"
 #include "ds3_pad_handler.h"
 #include "ds4_pad_handler.h"
@@ -792,7 +793,9 @@ void pad_thread::operator()()
 			m_track_start_press_begin_timestamp = 0;
 		}
 
+        const u64 probe_begin=menu_probe::enabled()?get_system_time():0;
 		thread_ctrl::wait_for(pad_sleep);
+        if(probe_begin)menu_probe::emit("pad_poll",fmt::format("{\"mode\":%u,\"sleep_us\":%llu,\"elapsed_us\":%llu,\"connected\":%u}",u32(pad_mode.load()),pad_sleep,get_system_time()-probe_begin,m_info.now_connect));
 	}
 
 	stop_threads();

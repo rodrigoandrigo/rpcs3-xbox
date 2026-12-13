@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/RuntimeMenuProbe.h"
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
 #include "Emu/Memory/vm.h"
@@ -611,7 +612,9 @@ namespace spu
 			{
 				if (const u32 max_concurrent_instructions = g_cfg.core.preferred_spu_threads)
 				{
+                    const u64 probe_begin=menu_probe::enabled()?get_system_time():0;
 					acquire_pc_address(spu, pc, g_cfg.core.spu_delay_penalty, max_concurrent_instructions);
+                    if(probe_begin)menu_probe::emit("spu_issue",fmt::format("{\"limit\":%u,\"wait_us\":%llu}",max_concurrent_instructions,get_system_time()-probe_begin));
 					active = true;
 				}
 			}
@@ -3673,6 +3676,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 
 	const auto cpu = get_current_cpu_thread();
 	rsx::reservation_lock rsx_lock(addr, 128, lock_rsx && g_cfg.core.rsx_accurate_res_access);
+    if(lock_rsx&&menu_probe::enabled())menu_probe::emit("rsx_reservation",fmt::format("{\"enabled\":%s,\"address\":%u}",g_cfg.core.rsx_accurate_res_access?"true":"false",addr));
 
 	u64 shared_mem = vm::g_shmem[addr >> 16];
 
@@ -5986,6 +5990,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 						{
 							group->spurs_running.notify_all();
 						}
+                        if(menu_probe::enabled())menu_probe::emit("spurs_group",fmt::format("{\"effective_max\":%u,\"running\":%u}",group->max_run,group->spurs_running.load()));
 					}
 				}
 

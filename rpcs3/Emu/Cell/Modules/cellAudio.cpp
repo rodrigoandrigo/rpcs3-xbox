@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/RuntimeMenuProbe.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -116,6 +117,7 @@ void cell_audio_config::reset(bool backend_changed)
 
 	time_stretching_enabled = raw_time_stretching_enabled;
 	time_stretching_threshold = raw.time_stretching_threshold / 100.0f;
+    if(menu_probe::enabled())menu_probe::emit("audio_configuration",fmt::format("{\"buffering\":%s,\"duration_us\":%llu,\"buffers\":%u,\"stretching\":%s,\"threshold\":%f}",buffering_enabled?"true":"false",desired_buffer_duration,num_allocated_buffers,time_stretching_enabled?"true":"false",time_stretching_threshold));
 
 	// Warn if audio backend does not support all requested features
 	if (raw.buffering_enabled && !buffering_enabled)
@@ -183,6 +185,7 @@ audio_ringbuffer::~audio_ringbuffer()
 f32 audio_ringbuffer::set_frequency_ratio(f32 new_ratio)
 {
 	frequency_ratio = static_cast<f32>(resampler.set_tempo(new_ratio));
+    if(menu_probe::enabled())menu_probe::emit("audio_resampler",fmt::format("{\"tempo\":%f}",frequency_ratio));
 
 	return frequency_ratio;
 }
@@ -1500,6 +1503,17 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 			fmt::throw_exception("Unknown channel count (port=%u, channel=%d)", port.number, port.num_channels);
 		}
 	}
+    if(menu_probe::enabled())
+    {
+        static thread_local u64 last=0;
+        const u64 now=get_system_time();
+        if(now-last>=250000)
+        {
+            last=now;double energy=0;float peak=0;
+            for(u32 i=0;i<out_buffer_sz;++i){energy+=double(out_buffer[i])*out_buffer[i];peak=std::max(peak,std::abs(out_buffer[i]));}
+            menu_probe::emit("audio_pcm",fmt::format("{\"samples\":%u,\"rms\":%f,\"peak\":%f,\"gain\":%f}",out_buffer_sz,std::sqrt(energy/out_buffer_sz),peak,master_volume));
+        }
+    }
 }
 
 void cell_audio_thread::finish_port_volume_stepping()

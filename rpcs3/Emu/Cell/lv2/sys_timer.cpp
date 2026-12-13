@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "sys_timer.h"
+#include "Utilities/RuntimeMenuProbe.h"
 
 #include "Emu/IdManager.h"
 #include "Emu/Cell/ErrorCodes.h"
@@ -449,6 +450,8 @@ error_code sys_timer_sleep(ppu_thread& ppu, u32 sleep_time)
 
 error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 {
+    const u64 probe_begin=menu_probe::enabled()?get_system_time():0;
+    u64 scheduler_wait=0;
 	ppu.state += cpu_flag::wait;
 
 	sys_timer.trace("sys_timer_usleep(sleep_time=0x%llx)", sleep_time);
@@ -467,7 +470,8 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 			sleep_time = std::max<u64>(1, utils::sub_saturate<u64>(sleep_time, -add_time));
 		}
 
-		lv2_obj::sleep(ppu, g_cfg.core.sleep_timers_accuracy < sleep_timers_accuracy_level::_usleep ? sleep_time : 0);
+		scheduler_wait=g_cfg.core.sleep_timers_accuracy < sleep_timers_accuracy_level::_usleep ? sleep_time : 0;
+		lv2_obj::sleep(ppu,scheduler_wait);
 
 		if (!lv2_obj::wait_timeout(sleep_time, &ppu, true, true))
 		{
@@ -479,5 +483,6 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 		std::this_thread::yield();
 	}
 
+    if(probe_begin)menu_probe::emit("ppu_sleep",fmt::format("{\"requested_us\":%llu,\"elapsed_us\":%llu,\"scheduler_wait_us\":%llu}",sleep_time,get_system_time()-probe_begin,scheduler_wait));
 	return CELL_OK;
 }

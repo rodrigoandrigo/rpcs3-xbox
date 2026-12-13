@@ -8,6 +8,7 @@
 #include "Utilities/StrUtil.h"
 
 #include "XAudio2Backend.h"
+#include "Utilities/RuntimeMenuProbe.h"
 #include <Windows.h>
 #include <system_error>
 
@@ -250,6 +251,13 @@ bool XAudio2Backend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSi
 	}
 
 	XAUDIO2_VOICE_DETAILS vd{};
+    // Keep feature tests silent after the real guest mixer and XAudio engine.
+    // Does not change the user's endpoint volume or the PCM/gain being tested.
+    if(menu_probe::enabled())
+    {
+        if(FAILED(m_master_voice->SetVolume(0.f))){m_master_voice->DestroyVoice();m_master_voice=nullptr;return false;}
+        menu_probe::emit("audio_host",std::string("{\"mastering_voice_open\":true,\"test_output_muted\":true}"));
+    }
 	m_master_voice->GetVoiceDetails(&vd);
 
 	if (vd.InputChannels == 0)
