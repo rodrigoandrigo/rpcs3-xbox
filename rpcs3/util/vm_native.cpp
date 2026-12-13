@@ -8,6 +8,9 @@
 #include "Utilities/lockless.h"
 #include <Windows.h>
 #include <span>
+#ifdef RPCS3_UWP
+#include "util/uwp_executable_memory.h"
+#endif
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -101,9 +104,8 @@ namespace utils
 			if (!(prot & exec_mask))
 				return ::VirtualAllocFromApp(addr, size, type, prot);
 
-			PVOID ret = ::VirtualAllocFromApp(addr, size, type, PAGE_READWRITE);
-			ULONG old;
-			if (ret && (type & MEM_COMMIT) && !::VirtualProtectFromApp(ret, size, prot, &old))
+			PVOID ret = utils::uwp_memory::allocate_executable(addr,size,type,prot);
+			if (!ret)
 			{
 				// JIT code (asmjit, LLVM) can't run without this; say so before the caller's ensure() fails.
 				const DWORD err = ::GetLastError();

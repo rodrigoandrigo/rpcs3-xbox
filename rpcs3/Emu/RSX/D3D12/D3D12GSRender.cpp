@@ -305,6 +305,9 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 			);
 
     D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS13 blend_options{};
+    m_alpha_blend_factor_supported=SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13,&blend_options,sizeof(blend_options)))&&blend_options.AlphaBlendFactorSupported;
+    rsx_log.notice("D3D12 constant-alpha blend factor support: %u",m_alpha_blend_factor_supported);
     m_direct_vertex_upload=SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof(architecture)))&&architecture.UMA;
     if(const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT"))
     {
@@ -420,7 +423,9 @@ void D3D12GSRender::on_init()
 		//Init must have failed
 		fmt::throw_exception("No D3D12 device was created");
 	}
-	m_config.supports_host_gpu_labels = false; // Labels use a synchronous GPU fence.
+	// Enables the common decoder's call into release_GCM_label. That hook
+	// fences the GPU, then returns false so the core performs the guest write.
+	m_config.supports_host_gpu_labels = true;
 	m_config.supports_hw_a2c = true;
 	m_config.supports_hw_msaa = true;
 }
@@ -430,10 +435,18 @@ bool D3D12GSRender::release_GCM_label(u32, u32, u32)
 	// Complete GPU work before the common processor writes the guest label.
 	copy_render_target_to_dma_location();
 	auto& storage = get_current_resource_storage();
-	storage.close("guest_label");
-	storage.execute(m_command_queue.Get());
-	wait_for_command_queue(m_device.Get(), m_command_queue.Get());
-	storage.set_new_command_list(true);
+    const bool submitted=storage.pending_gpu_work||storage.segments.pending();
+    if(submitted)
+    {
+        storage.close("guest_label");
+        storage.execute(m_command_queue.Get());
+    }
+    if(m_label_completed_epoch!=m_submission_epoch)
+    {
+        wait_for_command_queue(m_device.Get(),m_command_queue.Get());
+        m_label_completed_epoch=m_submission_epoch;
+    }
+    if(submitted)storage.set_new_command_list(true);
 	return false;
 }
 
