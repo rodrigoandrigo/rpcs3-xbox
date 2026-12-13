@@ -264,6 +264,7 @@ def main():
         (user / 'savestate-compatible').write_text('1')
     if a.menu_script:
         (user / 'menu-actions').write_text(a.menu_script.read_text())
+        (user / 'menu-effects').write_text('1')
     if a.rsx_idle_sleep is not None:
         (user / 'rsx_idle_sleep').write_text(str(a.rsx_idle_sleep))
     if a.gpu_debug:
