@@ -12,6 +12,8 @@ def summarize(root, start, end):
         raise ValueError('Debugger runs are excluded from performance comparisons')
     if summary.get('renderer_matches_request') is False:
         raise ValueError('Renderer does not match the requested backend')
+    if summary.get('intrusive_diagnostics'):
+        raise ValueError('CPU snapshots are excluded from performance comparisons')
     with (root / 'user/samples.csv').open() as stream:
         rows = list(csv.DictReader(stream))
     selected = [r for r in rows if start <= float(r['running_seconds']) <= end]

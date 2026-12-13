@@ -51,6 +51,9 @@ class PerformanceSummaryTests(unittest.TestCase):
     def test_wrong_renderer_excluded(self):
         (self.root/'summary.json').write_text(json.dumps({'renderer_matches_request':False}))
         with self.assertRaisesRegex(ValueError,'requested backend'): summarize(self.root,65,115)
+    def test_cpu_snapshot_excluded(self):
+        (self.root/'summary.json').write_text(json.dumps({'intrusive_diagnostics':True}))
+        with self.assertRaisesRegex(ValueError,'CPU snapshots'): summarize(self.root,65,115)
     def test_thirty_fps_tail_threshold(self):
         self.samples([[65,1,30,30],[66,1,30,30]])
         (self.root/'user/running-start-ms').write_text('1000')

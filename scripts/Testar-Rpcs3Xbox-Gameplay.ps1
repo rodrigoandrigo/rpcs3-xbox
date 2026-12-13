@@ -8,7 +8,12 @@ param(
     [string]$OutputDirectory,
     [string]$InputScript,
     [string]$ReuseRun,
-    [ValidateRange(15,600)][int]$Seconds = 180,
+    [string]$WarmCacheRun,
+    [string]$AssetCache,
+    [string]$PatchFile,
+    [string]$PatchConfig,
+    [switch]$ColdSpuCache,
+    [ValidateRange(15,7200)][int]$Seconds = 180,
     [ValidateRange(15,7200)][int]$StartupSeconds = 600,
     [string]$Python = 'python',
     [switch]$SkipBuild,
@@ -45,6 +50,11 @@ exit /b %errorlevel%
 if ($InputScript) { $arguments += @('--input-script', (Resolve-Path -LiteralPath $InputScript).Path) }
 if ($LicensePath) { $arguments += @('--license', (Resolve-Path -LiteralPath $LicensePath).Path) }
 if ($ReuseRun) { $arguments += @('--reuse-run', (Resolve-Path -LiteralPath $ReuseRun).Path) }
+if ($WarmCacheRun) { $arguments += @('--warm-cache-run', (Resolve-Path -LiteralPath $WarmCacheRun).Path) }
+if ($AssetCache) { $arguments += @('--asset-cache', [IO.Path]::GetFullPath($AssetCache)) }
+if ([bool]$PatchFile -ne [bool]$PatchConfig) { throw 'Specify PatchFile and PatchConfig together' }
+if ($PatchFile) { $arguments += @('--patch-file', (Resolve-Path -LiteralPath $PatchFile).Path, '--patch-config', (Resolve-Path -LiteralPath $PatchConfig).Path) }
+if ($ColdSpuCache) { $arguments += '--cold-spu-cache' }
 if ($DumpShaders) { $arguments += '--dump-shaders' }
 & $Python @arguments
 exit $LASTEXITCODE

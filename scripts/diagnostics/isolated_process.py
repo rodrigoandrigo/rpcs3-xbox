@@ -75,7 +75,7 @@ def checked(value):
     return value
 
 
-def run(argv, cwd, log, timeout, performance_qos=False):
+def run(argv, cwd, log, timeout, performance_qos=False, new_console=False, background=False):
     """Run one owned process tree; close-job kills descendants, including on errors."""
     desktop_name = 'RPCS3Test_' + uuid.uuid4().hex
     desktop = checked(U.CreateDesktopW(desktop_name, None, None, 0, 0x01FF, None))
@@ -102,7 +102,12 @@ def run(argv, cwd, log, timeout, performance_qos=False):
         info = ProcessInfo()
         command = C.create_unicode_buffer(subprocess.list2cmdline([str(x) for x in argv]))
         # Assign while suspended: no child can escape the owned process tree.
-        checked(K.CreateProcessW(None, command, None, None, True, 0x08000004,
+        # Builds may request an owned hidden console to select UTF-8 for MSVC
+        # /showIncludes. It remains on the private desktop with stdin=NUL.
+        creation_flags = 0x00000014 if new_console else 0x08000004
+        if background:
+            creation_flags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS; owned build only
+        checked(K.CreateProcessW(None, command, None, None, True, creation_flags,
                                  None, str(Path(cwd).resolve()), C.byref(startup), C.byref(info)))
         process, thread = info.process, info.thread
         checked(K.AssignProcessToJobObject(job, process))

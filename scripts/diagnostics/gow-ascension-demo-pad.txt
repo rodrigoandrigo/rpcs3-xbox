@@ -1,0 +1,8 @@
+# First-run display setup and Single Player. No physical input is used.
+# Times are relative to guest execution, after initial PPU compilation.
+40 start 300
+60 cross 350
+75 cross 350
+90 cross 350
+105 cross 350
+120 cross 350

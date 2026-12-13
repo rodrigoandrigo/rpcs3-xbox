@@ -9,6 +9,8 @@ p = argparse.ArgumentParser()
 p.add_argument('--run', required=True, type=Path)
 p.add_argument('--buttons', required=True)
 p.add_argument('--hold-ms', type=int, default=1500)
+for axis in ['left-x','left-y','right-x','right-y']:
+    p.add_argument('--'+axis,type=float,default=0.0)
 a = p.parse_args()
 root = a.run.resolve()
 report = json.loads((root / 'summary.json').read_text())
@@ -23,12 +25,18 @@ for part in a.buttons.split('+'):
 if not 0 <= a.hold_ms <= 60000:
     raise ValueError('hold-ms must be between 0 and 60000')
 path = root / 'user/controller.buttons'
-event = dict(utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), buttons=a.buttons, value=value, hold_ms=a.hold_ms)
+axes=[getattr(a,name) for name in ['left_x','left_y','right_x','right_y']]
+if any(not -1.0<=axis<=1.0 for axis in axes):
+    raise ValueError('Analog axes must be between -1 and 1')
+axes_path=root/'user/controller.axes'
+event = dict(utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), buttons=a.buttons, value=value, axes=axes, hold_ms=a.hold_ms)
 with (root / 'virtual-input.jsonl').open('a') as log:
     log.write(json.dumps(event) + '\n')
 try:
     path.write_text(hex(value))
+    axes_path.write_text(' '.join(str(round(axis*32767)) for axis in axes))
     time.sleep(a.hold_ms / 1000)
 finally:
     path.write_text('0')
+    axes_path.write_text('0 0 0 0')
 print('VIRTUAL_PAD_RELEASED:', json.dumps(event))

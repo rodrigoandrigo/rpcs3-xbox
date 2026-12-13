@@ -28,6 +28,10 @@ def main():
     for name, markers in [('default_off', []), ('explicit_disable_wins', ['pso_library', 'no_pso_library'])]:
         user = root / name
         user.mkdir()
+        expected_spu='Mega' if name=='explicit_disable_wins' else 'Safe'
+        if expected_spu=='Mega':
+            (user/'rpcs3').mkdir()
+            (user/'rpcs3/config.yml').write_text('Core:\n  SPU Block Size: Mega\n')
         (user / 'storage').write_text('local')
         for marker in ['pso_library_check', 'null_audio', 'telemetry_no', 'stats_overlay_defaults', *markers]:
             (user / marker).write_text('')
@@ -88,12 +92,15 @@ def main():
                   'COMPILE_SCREEN_PARITY_PASS' in log and
                   'COMMAND_LIST_OWNERSHIP_PASS' in log and
                   'COMMAND_RECORDING_VALIDATION_PASS' in log and
+                  'FINITE_VISIBILITY_FALLBACK_PASS' in log and
+                  'NATIVE_LAZY_RECOVERY_PASS' in log and
+                  'UWP: configured SPU block size: '+expected_spu in log and
                   'LATE_INDEX_REBIND_PASS' in log and
                   'MISSING_INDEX_NEGATIVE_CONTROL_PASS' in log and
                   'DIAGNOSTIC_REFRESH_PASS' in log and
                   'D3D12 PSO library: off' in log and
                   'D3D12 native pipeline library: disabled' in log and not artifacts)
-        results.append(dict(name=name, result='PASS' if passed else 'FAIL', process=process,
+        results.append(dict(name=name, result='PASS' if passed else 'FAIL', configured_spu_block_size=expected_spu, process=process,
                             texture_support=support, resource_preflight=preflight, resource_planes=planes, resource_transitions=resource, library_artifacts=artifacts, runtime_diagnostic=diagnostic, failure_report=failure, log=str(log_file)))
     report = dict(result='PASS' if all(r['result'] == 'PASS' for r in results) else 'FAIL',
                   executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
