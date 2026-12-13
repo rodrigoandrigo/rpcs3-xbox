@@ -207,3 +207,17 @@ and the device-local copy path on discrete GPUs. direct/copy are diagnostic A/B
 overrides. Capture images and renderer errors must be checked with either path.
 A warm-cache run avoids an unnecessary first copy of the old cache subtree;
 asset hashes are memoized only within a process using path/size/mtime identity.
+
+
+For low-FPS navigation, set_virtual_pad.py --run RUN --buttons cross
+--hold-ms 500 --hold-frames 3 --timeout-ms 30000 keeps the private virtual
+button held until both the minimum duration and presented-frame delta are met.
+The timeout always releases buttons and axes. virtual-input.jsonl records
+observed frames and timeout status. Frame delivery alone does not prove that
+the game accepted the action. Inspect the next capture before another command.
+Do not overlap these commands with a timed input script.
+
+--patch-file and --patch-config import explicitly selected RPCS3 patches only
+into the isolated profile; hashes are recorded in summary.json. The NPUA70265
+MLAA patch is a title compatibility workaround. Cinematic playback with it is
+neither gameplay confirmation nor a generic MLAA emulation fix.

@@ -291,6 +291,8 @@ def main():
     (root / 'summary.json').write_text(json.dumps(report, indent=2))
     print('GAMEPLAY_OUTPUT=' + str(root), flush=True)
     probe = run([sys.executable, Path(__file__).with_name('probe_isolation.py')], root, root / 'isolation.log', 15)
+    report['isolation_probe'] = probe
+    (root / 'summary.json').write_text(json.dumps(report, indent=2))
     if probe['exit_code'] or 'INPUT_ISOLATION_PASS' not in (root / 'isolation.log').read_text():
         raise RuntimeError('Private desktop isolation failed')
     old = os.environ.get('RPCS3_XBOX_TEST_ROOT')
