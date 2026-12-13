@@ -41,10 +41,79 @@ LONG WINAPI diagnostic_native_fault(EXCEPTION_POINTERS* exception)
         diagnostic_crash_filter(exception);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+void diagnostic_cpu_snapshot()
+{
+    fs::write_file(g_local_dir+"cpu-snapshot.json",fs::rewrite,std::string("{\"intrusive_diagnostics\":true,\"threads_paused\":true}\n"));
+    std::string text="Diagnostic snapshot: CPU threads paused; exclude this run from FPS comparisons.\n";
+    cpu_thread::suspend_all(nullptr,{},[&]
+    {
+        idm::select<named_thread<ppu_thread>>([&](u32,ppu_thread& thread)
+        {
+            fmt::append(text,"Thread name: %s\n",thread.get_name());
+            thread.dump_all(text);
+            // Sample pointer targets while all guest CPU writers are paused.
+            // Bounded, read-only data helps distinguish a stalled queue from
+            // slow progress without changing guest registers or synchronization.
+            for(u32 reg=0;reg<32;++reg)
+            {
+                const u64 value=thread.gpr[reg];
+                if(value>UINT32_MAX || !vm::check_addr(static_cast<u32>(value),vm::page_readable,128))continue;
+                const u32 address=static_cast<u32>(value);
+                fmt::append(text,"Pointer r%u at 0x%08x:\n",reg,address);
+                for(u32 offset=0;offset<128;offset+=16)
+                {
+                    fmt::append(text,"%08x:",address+offset);
+                    for(u32 byte=0;byte<16;++byte)fmt::append(text," %02x",vm::read8(address+offset+byte));
+                    text+='\n';
+                }
+            }
+            text+='\n';
+        });
+        idm::select<named_thread<spu_thread>>([&](u32 id,spu_thread& thread)
+        {
+            fmt::append(text,"Thread name: %s\n",thread.get_name());
+            thread.dump_all(text);text+='\n';
+            fs::write_file(fmt::format("%scpu-snapshot-spu-%08x.bin",g_local_dir,id),fs::rewrite,
+                reinterpret_cast<const char*>(thread.ls),SPU_LS_SIZE);
+        });
+        idm::select<lv2_obj,lv2_cond>([&](u32 id,lv2_cond& condition)
+        {
+            const auto* waiter=atomic_storage<ppu_thread*>::load(condition.sq);
+            const u32 owner=condition.mutex?condition.mutex->control.load().owner:0;
+            fmt::append(text,"Condition id=0x%x name=0x%llx mutex=0x%x owner=0x%x waiter=0x%x\n",
+                id,condition.name,condition.mtx_id,owner,waiter?waiter->id:0);
+        });
+    });
+    if(const auto rsx=rsx::get_current_renderer();rsx&&rsx->ctrl)
+    {
+        rsx::eng_lock lock(rsx);
+        fmt::append(text,"\nRSX get=0x%x put=0x%x semaphore=0x%x cmd=0x%x\n",+rsx->ctrl->get,+rsx->ctrl->put,rsx->last_sema_addr,rsx->last_sema_cmd);
+        rsx->zcull().dump_state(text);
+    }
+    fs::write_file(g_local_dir+"cpu-snapshot.txt",fs::rewrite,text);
+}
 DWORD diagnostic_gameplay_session()
 {
+    diagnostic_crash_file = CreateFileA((g_local_dir+"native-crash.txt").c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    ensure(diagnostic_crash_file!=INVALID_HANDLE_VALUE);
+    diagnostic_previous_filter = SetUnhandledExceptionFilter(diagnostic_unhandled_filter);
+    // The core first services recoverable lazy shared-memory faults. Record
+    // native faults only after it declines them, not as first-chance crashes.
+    AddVectoredExceptionHandler(0, diagnostic_native_fault);
     if (fs::is_file(g_local_dir+"pso_library_check"))
     {
+        for(unsigned n=0;n<32;++n)
+        {
+            utils::shm memory(0x10000,utils::shm::lazy_commit);
+            volatile u8* self=ensure(memory.map_self());
+            self[16]=static_cast<u8>(n);self[65535]=static_cast<u8>(n^0xa5);
+            auto* alias=ensure(memory.map(nullptr));
+            ensure(alias[16]==n && alias[65535]==(n^0xa5));
+            memory.unmap(alias);
+        }
+        LARGE_INTEGER recorded{};ensure(GetFileSizeEx(diagnostic_crash_file,&recorded) && recorded.QuadPart==0);
+        sys_log.success("NATIVE_LAZY_RECOVERY_PASS: 32 host-first-touch mappings recovered without false crash records");
         const DWORD result=diagnostic_pipeline_library_check();
         // All test-owned COM resources have been released. Match the isolated
         // gameplay harness exit, without unrelated host/CRT shutdown paths.
@@ -53,10 +122,6 @@ DWORD diagnostic_gameplay_session()
         logs::listener::sync_all();
         ExitProcess(result);
     }
-    diagnostic_crash_file = CreateFileA((g_local_dir+"native-crash.txt").c_str(), GENERIC_WRITE,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-    diagnostic_previous_filter = SetUnhandledExceptionFilter(diagnostic_unhandled_filter);
-    AddVectoredExceptionHandler(1, diagnostic_native_fault);
     const auto spec = [](const char* name) { return fmt::trim(fs::file(g_local_dir + name).to_string(), " \t\r\n"); };
     const std::string firmware = spec("firmware.path");
     const std::string package = spec("game.path");
@@ -97,10 +162,31 @@ DWORD diagnostic_gameplay_session()
 #endif
     if(fs::is_file(g_local_dir+"null_renderer")){g_cfg.video.renderer.set(video_renderer::null);backend_name="null";}
     fs::write_file(g_local_dir+"renderer.backend",fs::rewrite,backend_name);
+#ifdef HAVE_VULKAN
+    if(backend_name=="vulkan")
+    {
+        // This entry point is never packaged. Load the selected diagnostic
+        // driver explicitly; LoadPackagedLibrary requires package identity.
+        using loader_fn=HMODULE(WINAPI*)(LPCWSTR,HANDLE,DWORD);
+        const auto loader=reinterpret_cast<loader_fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"LoadLibraryExW"));
+        const std::string utf8_path=fs::is_file(g_local_dir+"vulkan-driver.path")?spec("vulkan-driver.path"):get_package_dir()+"vulkan_dzn.dll";
+        std::wstring path(utf8_path.size()+1,L'\0');
+        if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8_path.c_str(),-1,path.data(),static_cast<int>(path.size())))return 27;
+        const auto module=loader?loader(path.c_str(),nullptr,0x100|0x800):nullptr;
+        if(!module || !uwp_vkshim_bind_diagnostic_driver(module))
+        {
+            fs::write_file(g_local_dir+"failure.txt",fs::rewrite,fmt::format("Standalone Vulkan driver preload failed: %u",GetLastError()));
+            return 27;
+        }
+    }
+#endif
     g_cfg.video.debug_output.set(fs::is_file(g_local_dir + "gpu_debug"));
     g_cfg.video.log_programs.set(fs::is_file(g_local_dir + "dump_shaders"));
     if (g_cfg.video.log_programs) fs::create_path(fs::get_cache_dir()+"shaderlog/");
-    g_cfg.audio.renderer.set(audio_renderer::null);
+    const bool xaudio=fs::is_file(g_local_dir+"audio-xaudio2");
+    g_cfg.audio.renderer.set(xaudio?audio_renderer::xaudio:audio_renderer::null);
+    if(xaudio)g_cfg.audio.volume.set(0); // Silence only the isolated emulator, not Windows volume.
+    fs::write_file(g_local_dir+"audio.backend",fs::rewrite,std::string(xaudio?"xaudio2":"null"));
     g_cfg.net.net_active.set(np_internet_status::disabled);
     g_cfg.video.perf_overlay.enabled.set(fs::is_file(g_local_dir+"native-overlays"));
     g_cfg.core.llvm_threads.set(4);
@@ -205,6 +291,11 @@ DWORD diagnostic_gameplay_session()
         {
             next_control_poll=now+250;
             if (fs::is_file(g_local_dir+"stop.request")) break;
+            if(fs::is_file(g_local_dir+"cpu-snapshot.request"))
+            {
+                fs::remove_file(g_local_dir+"cpu-snapshot.request");
+                diagnostic_cpu_snapshot();
+            }
         }
         run_main_thread_queue();
         if(now>=next_graphics_report){save_graphics_diagnostic();next_graphics_report=now+5000;}
@@ -232,7 +323,7 @@ DWORD diagnostic_gameplay_session()
     std::fflush(nullptr);
     logs::listener::sync_all();
     const bool failed = g_state == shell_state::failed;
-    fs::write_file(g_local_dir + "session.done", fs::rewrite, std::string_view(failed ? "FAILED" : "COMPLETED"));
+    fs::write_file(g_local_dir + "session.done", fs::rewrite, std::string(failed ? "FAILED" : "COMPLETED"));
     // The harness owns this process tree. Avoid unrelated application exit/UI paths.
     ExitProcess(failed ? 25 : 0);
 }

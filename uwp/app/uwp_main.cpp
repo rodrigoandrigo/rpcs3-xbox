@@ -51,6 +51,9 @@
 #include "Emu/emu_callbacks.h"
 #include "Emu/IdManager.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
+#include "Emu/RSX/RSXZCULL.h"
+#include "Emu/RSX/Core/RSXEngLock.hpp"
+#include "Emu/Cell/lv2/sys_cond.h"
 #include "Emu/RSX/Core/RSXUwpOptions.h"
 #include "Emu/RSX/D3D12/D3D12RuntimeStatus.h"
 #ifdef HAVE_D3D12
@@ -114,6 +117,9 @@ extern "C" void uwp_heap_guard_open_log(const wchar_t* path);
 extern "C" void uwp_lazy_report(char* out, size_t size);
 #ifdef HAVE_VULKAN
 extern "C" void (*uwp_vkshim_log)(const char* where, const char* text);
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+extern "C" bool uwp_vkshim_bind_diagnostic_driver(HMODULE module);
+#endif
 #endif
 LOG_CHANNEL(sys_log, "SYS");
 
@@ -1320,8 +1326,9 @@ namespace
 			// 36+ minutes on the first boot on the Xbox. Without it only the modules that load get
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
-			// Measured on the Xbox XMB: Mega SPU blocks are safe and marginally faster.
-			g_cfg.core.spu_block_size.set(spu_block_size_type::mega);
+            // Preserve the configured SPU block size. The core defaults to Safe;
+            // an XMB-only Mega measurement does not establish game compatibility.
+            sys_log.notice("UWP: configured SPU block size: %s",g_cfg.core.spu_block_size.get());
 			// The shader interpreter costs ~1.5 GB of the 5 GB and ~20 s of XMB load on the Xbox,
 			// with no fps gain; Relaxed ZCULL Sync breaks RSX pipelines on Dozen.
 			g_cfg.video.shadermode.set(shader_mode::async_recompiler);

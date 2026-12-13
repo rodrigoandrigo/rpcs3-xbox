@@ -7,6 +7,27 @@ DWORD diagnostic_pipeline_library_check()
         using Microsoft::WRL::ComPtr;
         g_cfg.video.renderer.set(video_renderer::d3d12);
         ensure(!g_uwp_pso_library);
+        {
+            rsx::reports::occlusion_query_provider provider;
+            rsx::reports::occlusion_query_info query{};
+            provider.get_occlusion_query_result(&query);
+            ensure(provider.check_occlusion_query_status(&query));
+            ensure(query.result==1);
+            struct report_probe final:rsx::reports::ZCULL_control
+            {
+                using ZCULL_control::read_host_query;
+            };
+            auto control=std::make_unique<report_probe>();
+            query.orphaned=true;query.result=0;
+            control->read_host_query(&query);
+            ensure(query.result==1);
+            // Positive finite contributions remain visible and do not alias an
+            // unfinished UINT32_MAX report when accurate counts are enabled.
+            u32 total=0;
+            for(u32 n=0;n<8192;++n)total+=query.result;
+            ensure(total==8192 && total!=u32{umax});
+            sys_log.success("FINITE_VISIBILITY_FALLBACK_PASS: null/orphaned queries visible, finite, cumulative");
+        }
         // Disabled startup must not even dereference a device or root signature.
         d3d12::pso::init(nullptr,nullptr,nullptr,0,g_uwp_pso_library);
         d3d12::pso::tick();

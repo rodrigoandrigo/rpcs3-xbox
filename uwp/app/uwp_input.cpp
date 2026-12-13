@@ -462,12 +462,31 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 		: state->Gamepad.wButtons;
 	state->Gamepad.sThumbLX = (directions & XINPUT_GAMEPAD_DPAD_RIGHT) ? 32767 : (directions & XINPUT_GAMEPAD_DPAD_LEFT) ? -32767 : 0;
 	state->Gamepad.sThumbLY = (directions & XINPUT_GAMEPAD_DPAD_UP) ? 32767 : (directions & XINPUT_GAMEPAD_DPAD_DOWN) ? -32767 : 0;
-    // Match XInput: an unchanged controller does not generate new packets.
-    static WORD previous_buttons = 0;
-    static DWORD packet = 1;
-    if (encoded != previous_buttons)
+    static u64 last_axes_poll=0;
+    static SHORT axes[4]{};
+    const auto now=GetTickCount64();
+    if(now-last_axes_poll>=16)
     {
-        previous_buttons = encoded;
+        std::fill(std::begin(axes),std::end(axes),0);
+        if(const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT"))
+            if(fs::file input{std::string(root)+"/controller.axes"})
+            {
+                std::istringstream values(input.to_string());
+                int parsed[4]{};
+                if(values>>parsed[0]>>parsed[1]>>parsed[2]>>parsed[3])
+                    for(unsigned i=0;i<4;++i)axes[i]=static_cast<SHORT>(std::clamp(parsed[i],-32767,32767));
+            }
+        last_axes_poll=now;
+    }
+    state->Gamepad.sThumbLX=static_cast<SHORT>(std::clamp(int(state->Gamepad.sThumbLX)+axes[0],-32767,32767));
+    state->Gamepad.sThumbLY=static_cast<SHORT>(std::clamp(int(state->Gamepad.sThumbLY)+axes[1],-32767,32767));
+    state->Gamepad.sThumbRX=axes[2];state->Gamepad.sThumbRY=axes[3];
+    // Match XInput: an unchanged controller does not generate new packets.
+    static XINPUT_GAMEPAD previous_gamepad{};
+    static DWORD packet = 1;
+    if (std::memcmp(&state->Gamepad,&previous_gamepad,sizeof(previous_gamepad))!=0)
+    {
+        previous_gamepad = state->Gamepad;
         ++packet;
     }
 	state->dwPacketNumber = packet;
