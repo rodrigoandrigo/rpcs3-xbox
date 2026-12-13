@@ -117,3 +117,13 @@ target_compile_features(d3d12_msaa_depth_alias_test PRIVATE cxx_std_20)
 target_include_directories(d3d12_msaa_depth_alias_test PRIVATE ${RPCS3_ROOT}/rpcs3)
 target_link_libraries(d3d12_msaa_depth_alias_test PRIVATE d3d12 d3dcompiler dxgi windowsapp)
 add_test(NAME d3d12_msaa_depth_alias COMMAND d3d12_msaa_depth_alias_test)
+
+add_executable(d3d12_depth_packing_test depth_packing_test.cpp)
+target_compile_features(d3d12_depth_packing_test PRIVATE cxx_std_20)
+target_include_directories(d3d12_depth_packing_test PRIVATE ${RPCS3_ROOT}/rpcs3)
+add_test(NAME d3d12_depth_packing COMMAND d3d12_depth_packing_test)
+
+add_executable(d3d12_pipeline_key_test pipeline_key_test.cpp)
+target_compile_features(d3d12_pipeline_key_test PRIVATE cxx_std_20)
+target_include_directories(d3d12_pipeline_key_test PRIVATE ${RPCS3_ROOT}/rpcs3)
+add_test(NAME d3d12_pipeline_key COMMAND d3d12_pipeline_key_test)

@@ -55,6 +55,15 @@ int main(int argc, char**)
             {
                 d3d12::format_alias_cache converted;
                 converted.store(source.Get(),alias);
+                ComPtr<ID3D12Resource> unrelated;
+                d3d12::alias_check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_DEPTH_WRITE,nullptr,IID_PPV_ARGS(&unrelated)));
+                d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+                device->CreateDepthStencilView(unrelated.Get(),&view,views->GetCPUDescriptorHandleForHeapStart());
+                commands->ClearDepthStencilView(views->GetCPUDescriptorHandleForHeapStart(),D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,.75f,17,0,nullptr);
+                auto unrelated_alias=d3d12::make_format_alias(device.Get(),commands.Get(),unrelated.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,d3d12::format_alias::depth24_to_rgba8,cache);
+                auto unrelated_pixels=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),unrelated_alias->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,0);
+                converted.store(unrelated.Get(),unrelated_alias);
+                device->CreateDepthStencilView(source.Get(),&view,views->GetCPUDescriptorHandleForHeapStart());
                 auto* cached=converted.find(source.Get());
                 if(cached!=alias->image.Get())throw std::runtime_error("Converted alias cache miss");
                 d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
@@ -62,6 +71,7 @@ int main(int argc, char**)
                 if(reused.bytes!=data.bytes)throw std::runtime_error("Converted alias reuse changed pixels");
                 converted.invalidate(source.Get());
                 if(converted.find(source.Get()))throw std::runtime_error("Converted alias survived source write");
+                if(converted.find(unrelated.Get())!=unrelated_alias->image.Get())throw std::runtime_error("Unrelated conversion was invalidated");
                 d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
                 commands->ClearDepthStencilView(views->GetCPUDescriptorHandleForHeapStart(),D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,1.f,255,0,nullptr);
                 auto updated=d3d12::make_format_alias(device.Get(),commands.Get(),source.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,d3d12::format_alias::depth24_to_rgba8,cache,converted.recycle(source.Get()));
@@ -72,9 +82,12 @@ int main(int argc, char**)
                 const UINT new_expected[]{(new_packed>>8)&255,new_packed&255,255,(new_packed>>16)&255};
                 for(unsigned pixel=0;pixel<35;++pixel)for(unsigned channel=0;channel<4;++channel)
                     if(std::to_integer<UINT>(changed.bytes[pixel*4+channel])!=new_expected[channel])throw std::runtime_error("Converted alias stale after clear");
-                converted.invalidate_all();if(converted.find(source.Get()))throw std::runtime_error("Alias survived global invalidation");
+                d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+                auto unchanged=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),converted.find(unrelated.Get()),D3D12_RESOURCE_STATE_GENERIC_READ,0);
+                if(unchanged.bytes!=unrelated_pixels.bytes)throw std::runtime_error("Unrelated conversion pixels changed");
+                converted.invalidate_all();if(converted.find(source.Get())||converted.find(unrelated.Get()))throw std::runtime_error("Alias survived global invalidation");
                 converted.clear();
-                std::puts("D3D12_CONVERTED_ALIAS_CACHE_PASS exact_reuse=pass write_invalidation=pass clear_pixels=pass");
+                std::puts("D3D12_CONVERTED_ALIAS_CACHE_PASS exact_reuse=pass write_invalidation=pass clear_pixels=pass unrelated_pixels=pass");
             }
             if (cases==0)
             {
