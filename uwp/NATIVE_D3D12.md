@@ -545,3 +545,104 @@ Rejected transitions publish rejected/validation_error in resource_trace before
 throwing. Twelve deliberate negative cases verify rejection before GPU recording;
 a valid list then closes and executes without SDK errors. No game-title special
 case or package/certificate installation is involved.
+
+
+### 0.1.35.43: renderer performance experiments
+
+Close retains full preflight/history collection but serializes diagnostic JSON at
+presentation, every 500 ms for other submissions, and always on a failed Close.
+Trace capture_context/capture_generation/capture_ms identify the sampled list;
+close_count/snapshot_count/snapshot_us expose serialization work. A sampled
+successful trace can predate the latest Close; failure captures are immediate.
+
+Dynamic raw vertex streams can be read directly from the existing fenced upload
+arena, using SRV FirstElement for each allocation. UMA devices select this path;
+discrete devices retain DEFAULT-buffer copies. gameplay.py --vertex-upload can
+force direct/copy for A/B diagnostics. GPU tests read two distinct nonzero upload
+positions and compare exact red/green pixels. Upload generations still obey the
+same completion fences; no in-flight address or descriptor is overwritten.
+
+Immutable allocation footprints are cached on resource identity. Sampler decoding
+uses register dirty bits independently of texture-content invalidation, and GPU
+sampler banks are reused only for an unchanged global sampler epoch on the same
+heap. Heap rotation or a fenced storage reset invalidates the bank. CPU SRV
+contents and eight root bindings are still initialized for every draw.
+
+Feedback copies can be reused while their bound source remains unchanged.
+Color/depth/stencil write possibility invalidates the affected source before a
+draw. Clears, target changes, CPU writes/restores and presentation clear the
+cache. Source and snapshot COM identities remain owned; active submissions retain
+their usual fenced references. GPU tests check unchanged red/green contents and
+fresh blue contents after invalidation, including conservative depth-write logic.
+
+The performance script reports average FPS and percentiles of sampled intervals;
+these percentiles are not per-frame 1-percent lows. Captures must establish the
+phase. Loading screens, menus, SPU compilation and first-boot work must not be
+reported as gameplay FPS. Windows measurements do not establish Xbox performance.
+No resolution reduction, shader effect removal or game-specific path is used.
+
+
+Feedback snapshot allocation reuse is bounded to eight source identities and
+128 MiB of driver-reported allocation bytes. Invalidation marks contents stale
+without discarding a reusable allocation. Before copying changed contents again,
+the snapshot transitions GENERIC_READ -> COPY_DEST -> GENERIC_READ on the same
+queue, ordering all previous shader reads before overwrite. Target changes,
+restores and clears invalidate contents conservatively; CPU writes and
+presentation discard the pool. The GPU regression reuses the same allocation
+for red/green then blue contents and compares all pixels after each copy.
+
+
+### Coherence and volume-texture performance (0.1.35.44)
+
+Linear, single-mip ARGB8 3D textures can consume an exact-base 2D color surface
+without a CPU readback when its width/pitch and flattened slice rows match.
+`D3D12VolumeAlias.h` copies raw bytes through two buffer footprints, preserving
+BGRA/RGBA word bits and slice order. Bordered, swizzled, padded guest pitches, depth,
+multisample, mipmapped and incompatible layouts retain the materialization path.
+Fresh volume images and depth/half format aliases use bounded caches (32 MiB
+per cache, eight source identities). Source writes, restores, clears and CPU
+invalidations invalidate their contents; changing attachment bindings alone
+does not. Recorded command storage retains scratch resources until completion.
+
+Surface watches mark only potentially written attachments dirty. Clear operations
+force dirty tracking independently of draw masks. Already registered resources
+avoid repeated guest-page validation. Protection arbitration now sweeps aligned
+watch boundaries, preserving the strongest overlap and writable gaps without a
+page-by-watch traversal. A 4,000-operation differential test checks this policy.
+Sampler comparison mode is recomputed per shader use, including clearing the
+comparison bit when a regular shader follows a shadow shader.
+
+`gameplay.py --profile-renderer` enables optional inclusive CPU stage timings and
+surface-download/alias metadata in the isolated test root. Normal app execution
+does not enable this profiler. `renderer_profile.py --run RUN --start S --end E`
+summarizes a running-time interval; nested stage durations must not be summed.
+`performance_report.py` requires `--visual-confirmed` before accepting a gameplay
+result or stable-FPS goal. Inspect the captures first: a mission-start prompt can
+otherwise look like an ordinary running frame to telemetry.
+
+The GPU depth-alias test now checks exact cached pixels, invalidation, a linear
+2D-to-3D copy with three padded slices in both RGBA/BGRA formats, and SDK validation
+errors. Readback includes all depth slices for 3D diagnostic resources.
+
+Frame-time CSV recording uses one writer and one monotonic timestamp under the
+host frame mutex. Shader-loading and RSX frame producers must not reopen the
+same path independently. Summaries retain the malformed-row count and reject a
+stable-FPS claim if the timing file is corrupt, even when sampled FPS is high.
+
+Depth/half format aliases retain their immutable descriptor heaps, converted
+images and depth-plane scratch buffers across frames. A stale alias is recomputed
+on the same queue after explicit GENERIC_READ-to-UAV and plane-read-to-copy
+transitions; its descriptors are not rewritten while earlier GPU work can use
+them. Recycling requires the same source, root signature, pipeline and output
+format. The cache budget includes both output and depth-plane allocations.
+The GPU regression covers changed D24/D32S8 pixels and packed half-float colors
+while asserting that the resource and descriptor identities remain unchanged.
+UI-only refreshes do not retire or invalidate guest texture caches.
+Optional CPU profiling includes feedback-color, feedback-depth, format-conversion
+and MSAA-expansion scopes to distinguish nested texture preparation costs.
+
+Feedback snapshot contents are invalidated at a guest frame boundary while their
+bounded allocation pool survives. The next use copies fresh source pixels with
+COPY_DEST/read transitions; it never treats the previous frame as fresh data.
+CPU writes still clear the pool, and recorded ownership protects evicted images
+until queued work finishes. This retains the existing eight-source/128 MiB limit.
