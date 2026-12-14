@@ -213,6 +213,13 @@ DWORD diagnostic_gameplay_session()
         fs::create_path(g_local_dir + "frames/");
         u64 previous_time = boot_start, previous_frames = 0, next_capture = boot_start;
         std::vector<u8> pixels;
+        Microsoft::WRL::ComPtr<ID3D11Device> gpu_device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> gpu_context;
+        if(gpu_presentation_allowed())
+        {
+            const HRESULT hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&gpu_device,nullptr,&gpu_context);
+            if(FAILED(hr)){sys_log.error("GPU test host creation failed: 0x%x",u32(hr));sampling=false;std::fclose(csv);return;}
+        }
         while (sampling)
         {
             const u64 now = GetTickCount64();
@@ -225,12 +232,16 @@ DWORD diagnostic_gameplay_session()
             u64 frames;
             u32 width, height;
             pixels.clear(); // Retain capture capacity outside the frame mutex.
+            if(gpu_device)
+            {
+                update_diagnostic_gpu(gpu_device.Get(),gpu_context.Get(),now>=next_capture,pixels);
+            }
             {
                 std::lock_guard lock(g_frame_mutex);
                 frames = g_frame_serial;
                 width = g_frame_width;
                 height = g_frame_height;
-                if (now >= next_capture && frames && g_frame_pixels.size() == usz{width} * height * 4)
+                if (!gpu_device && now >= next_capture && frames && g_frame_pixels.size() == usz{width} * height * 4)
                     pixels = g_frame_pixels;
             }
             FILETIME created{}, exited{}, kernel{}, user{};
@@ -255,7 +266,7 @@ DWORD diagnostic_gameplay_session()
             }
             previous_time = now;
             previous_frames = frames;
-            Sleep(1000);
+            Sleep(gpu_device?16:1000);
         }
         std::fclose(csv);
     });

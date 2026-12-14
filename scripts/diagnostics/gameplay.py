@@ -97,6 +97,7 @@ def main():
     p.add_argument('--menu-script', type=Path, help='Timed emulator menu actions on the owned emulator thread')
     p.add_argument('--savestate-compatible', action='store_true')
     p.add_argument('--native-overlays', action='store_true')
+    p.add_argument('--gpu-presentation', action='store_true', help='Exercise the real shared D3D12/D3D11 GPU host, with pixel readback only for diagnostic captures')
     p.add_argument('--recording-reset', action='store_true')
     p.add_argument('--profile-renderer',action='store_true')
     p.add_argument('--ppu-trap-stub',type=int,choices=range(-64,65),metavar='-64..64',help='Compatibility experiment confined to this isolated profile')
@@ -260,6 +261,8 @@ def main():
         (user / 'recording-reset-probe').write_text('1')
     if a.native_overlays:
         (user / 'native-overlays').write_text('1')
+    if a.gpu_presentation:
+        (user / 'gpu-presentation').write_text('1')
     if a.savestate_compatible:
         (user / 'savestate-compatible').write_text('1')
     if a.menu_script:

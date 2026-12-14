@@ -25,6 +25,9 @@
 #include "Emu/RSX/D3D12/D3D12Formats.h"
 #include "Emu/RSX/D3D12/D3D12ResourceStates.h"
 #include "Emu/RSX/D3D12/D3D12Readback.h"
+#include "Emu/RSX/D3D12/D3D12GpuPresenter.h"
+#include "Emu/RSX/D3D12/D3D12NativeUI.h"
+#include "Utilities/RuntimeMenuProbe.h"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "uwp_localized.h"
 #include "uwp_telemetry.h"
@@ -181,6 +184,34 @@ namespace
 	std::mutex g_frame_spare_mutex; // only the emulator side; guards g_frame_spare
 	u32 g_frame_width = 0, g_frame_height = 0;
 	u64 g_frame_serial = 0;
+    void record_host_frame_time()
+    {
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+            // Shared by all frame producers under g_frame_mutex. Per-thread
+            // writers reopening the same path can overwrite buffered rows.
+            static FILE* frame_times = []() -> FILE*
+            {
+                const char* root = std::getenv("RPCS3_XBOX_TEST_ROOT");
+                if (!root) return nullptr;
+                auto* file = std::fopen((std::string(root) + "/frame-times.csv").c_str(), "w");
+                if (file)
+                {
+                    std::setvbuf(file, nullptr, _IOFBF, 1024 * 1024);
+                    std::fputs("tick_ms,frame,interval_us\n", file);
+                }
+                return file;
+            }();
+            static auto last_present = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (frame_times)
+            {
+                std::fprintf(frame_times, "%llu,%llu,%lld\n", GetTickCount64(), g_frame_serial,
+                    std::chrono::duration_cast<std::chrono::microseconds>(now-last_present).count());
+                if (g_frame_serial % 600 == 0) std::fflush(frame_times);
+            }
+            last_present = now;
+#endif
+    }
 
 	void save_screenshot(std::vector<u8> data, u32 width, u32 height, bool is_bgra);
 
@@ -221,31 +252,7 @@ namespace
 			g_frame_width = width;
 			g_frame_height = height;
 			++g_frame_serial;
-#ifdef RPCS3_UWP_GAMEPLAY_TEST
-            // Shared by all frame producers under g_frame_mutex. Per-thread
-            // writers reopening the same path can overwrite buffered rows.
-            static FILE* frame_times = []() -> FILE*
-            {
-                const char* root = std::getenv("RPCS3_XBOX_TEST_ROOT");
-                if (!root) return nullptr;
-                auto* file = std::fopen((std::string(root) + "/frame-times.csv").c_str(), "w");
-                if (file)
-                {
-                    std::setvbuf(file, nullptr, _IOFBF, 1024 * 1024);
-                    std::fputs("tick_ms,frame,interval_us\n", file);
-                }
-                return file;
-            }();
-            static auto last_present = std::chrono::steady_clock::now();
-            const auto now = std::chrono::steady_clock::now();
-            if (frame_times)
-            {
-                std::fprintf(frame_times, "%llu,%llu,%lld\n", GetTickCount64(), g_frame_serial,
-                    std::chrono::duration_cast<std::chrono::microseconds>(now-last_present).count());
-                if (g_frame_serial % 600 == 0) std::fflush(frame_times);
-            }
-            last_present = now;
-#endif
+            record_host_frame_time();
 		}
 		void take_screenshot(std::vector<u8>&& data, u32 width, u32 height, bool is_bgra) override
 		{
@@ -1034,6 +1041,8 @@ namespace
 	}
 
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
+bool gpu_presentation_allowed();
+void update_diagnostic_gpu(ID3D11Device*,ID3D11DeviceContext*,bool,std::vector<u8>&);
 #include "uwp_gameplay_session.inc"
 #endif
 	DWORD WINAPI emulator_thread(void*)
@@ -1813,8 +1822,56 @@ namespace
 		bool new_frame = false;
 	};
 
+    bool gpu_presentation_allowed()
+    {
+#ifdef RPCS3_UWP_GAMEPLAY_TEST
+        return fs::is_file(g_local_dir+"gpu-presentation");
+#else
+        return !fs::is_file(g_local_dir+"cpu_frame_presentation");
+#endif
+    }
+    std::unique_ptr<d3d12::host::gpu_presenter> g_gpu_presenter;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> g_gpu_disabled_queue;
+    std::vector<u8> capture_gpu_frame(ID3D11Device* device,ID3D11DeviceContext* context,ID3D11Texture2D* image)
+    {
+        D3D11_TEXTURE2D_DESC desc{};image->GetDesc(&desc);desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=desc.MiscFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;d3d12::host::check(device->CreateTexture2D(&desc,nullptr,&staging));context->CopyResource(staging.Get(),image);
+        D3D11_MAPPED_SUBRESOURCE mapped{};d3d12::host::check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped));std::vector<u8> bytes(usz(desc.Width)*desc.Height*4);
+        for(UINT y=0;y<desc.Height;++y)std::memcpy(bytes.data()+usz(y)*desc.Width*4,static_cast<const u8*>(mapped.pData)+usz(y)*mapped.RowPitch,usz(desc.Width)*4);
+        context->Unmap(staging.Get(),0);++d3d12::runtime::diagnostic_readbacks;return bytes;
+    }
+
 	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st, bool new_game = false)
 	{
+        if(gpu_presentation_allowed()&&g_cfg.video.renderer==video_renderer::d3d12)
+        {
+            auto publication=d3d12::presentation().acquire_color_frame();
+            if(publication.device&&publication.queue.Get()!=g_gpu_disabled_queue.Get())
+            {
+                try
+                {
+                    if(!g_gpu_presenter)g_gpu_presenter=std::make_unique<d3d12::host::gpu_presenter>();
+                    const auto frame=g_gpu_presenter->update(d3d12::presentation(),dev,ctx,d3d12::ui::render_gpu);
+                    d3d12::runtime::gpu_host_busy=g_gpu_presenter->busy_skips;
+                    if(frame.texture)
+                    {
+                        if(frame.fresh)
+                        {
+                            ++d3d12::runtime::gpu_host_frames;d3d12::runtime::delivered(frame.width,frame.height);
+                            ++d3d12::runtime::shown;d3d12::runtime::last_shown=d3d12::runtime::now_ms();
+                            std::lock_guard lock(g_frame_mutex);++g_frame_serial;g_frame_width=frame.width;g_frame_height=frame.height;record_host_frame_time();
+                        }
+                        if(menu_probe::enabled())menu_probe::emit("gpu_host",fmt::format("{\"frames\":%llu,\"cpu_frame_readbacks\":%llu,\"screenshot_readbacks\":%llu,\"diagnostic_readbacks\":%llu,\"busy\":%llu}",d3d12::runtime::gpu_host_frames.load(),d3d12::runtime::cpu_frame_readbacks.load(),d3d12::runtime::screenshot_readbacks.load(),d3d12::runtime::diagnostic_readbacks.load(),d3d12::runtime::gpu_host_busy.load()));
+                        return {true,d3d12::runtime::now_ms()-d3d12::runtime::last_shown.load()<1000,frame.texture,frame.fresh};
+                    }
+                }
+                catch(const std::exception& e)
+                {
+                    d3d12::presentation().set_gpu_consumer(false);g_gpu_disabled_queue=publication.queue;g_gpu_presenter.reset();
+                    sys_log.error("UWP GPU presentation unavailable; CPU fallback selected: %s",e.what());
+                }
+            }
+        }
 		static u64 shown_serial = 0;
 		static ID3D11Texture2D* frame_tex = nullptr;
 		static std::vector<u8> shown_pixels;
@@ -1865,6 +1922,12 @@ namespace
 			last_new_frame = std::chrono::steady_clock::now();
 		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex,upload};
 	}
+    void update_diagnostic_gpu(ID3D11Device* device,ID3D11DeviceContext* context,bool capture,std::vector<u8>& pixels)
+    {
+        const auto game=update_game_frame(device,context,g_state.load());
+        if(game.texture&&capture)pixels=capture_gpu_frame(device,context,game.texture);
+        if(game.have_frame&&game.new_frame)++d3d12::runtime::presented;
+    }
 
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
 	// PPU/SPU code compiles and the last frame has stopped changing, show a loading screen with
@@ -2288,6 +2351,7 @@ namespace
 			const shell_state st = effective_state();
 			if (!g.sc || !g.rtv || (!in_game && st != shell_state::running))
 			{
+                if(!in_game&&st==shell_state::finished){g_gpu_presenter.reset();g_gpu_disabled_queue.Reset();}
 				// The menu covers the panel: nothing to present.
 				g_xaml_have_frame = false;
 				g_xaml_frame_live = false;

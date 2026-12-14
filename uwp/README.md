@@ -320,7 +320,8 @@ tree; neither package nor certificate is installed. A missing trophy set is reco
 as unavailable, matching the hidden button in the actual menu.
 
 Native D3D12 leaves menu-only refreshes and paused presentations to the host's last
-completed image. Screenshot requests consume a completed native readback. Successful
+completed GPU image, with a new shared overlay snapshot. Screenshot requests schedule
+one explicit readback of the completed native output. Successful
 state loads request closure of the pause panel. If save preparation fails, the UWP
 frontend shows the reason and resumes the game; SPU savestate compatible mode is an
 explicit setting applied on the next boot. Core waits for stop/restart/load completion
@@ -363,7 +364,112 @@ session and never installs anything. GPU readbacks and resampling during this
 diagnostic are not a performance benchmark. `d3d12_resolution_scale_test` also
 checks color/depth/stencil restoration and 1/2/4-sample transfers on the GPU.
 
+The normal UWP host consumes native D3D12 frames through the existing
+`presentation_context`. D3D11/UWP allocates NT-handle shared textures, the native
+D3D12 device opens them, and a three-slot ring copies immutable published output
+on the producer's DIRECT queue. Independent producer/consumer shared fences order
+GPU work and protect each slot. A busy ring retains the previous displayed frame
+instead of waiting for pixel readback. The D3D11 host samples RGBA into its BGRA
+composition target; shared RSX overlay geometry, font layers, clipping, SDF and
+alpha are rendered on the GPU. No new GDK dependency is used.
+
+The renderer stops routine CPU-frame readbacks after the GPU consumer is ready.
+Startup/unsupported-device fallback remains explicit, and `LocalState/cpu_frame_presentation`
+forces the old route for diagnosis. The bridge checks adapter identity, fence
+support and producer queue changes. A restart must rebind even if the D3D12 device
+is the same object. The current composition target is SDR; unsupported interop or
+output modes select the logged CPU fallback. Screenshot/diagnostic readbacks have
+separate counters in `latest.json` (`cpu_frame_readbacks`, `screenshot_readbacks`,
+`diagnostic_readbacks`, `gpu_host_frames`, `gpu_overlay_draws`).
+
+For an isolated real-game test, add `--gpu-presentation --native-overlays` to
+`scripts/diagnostics/gameplay.py`, reuse the extracted profile with `--reuse-run`,
+and run `scripts/diagnostics/gpu_presentation_effects.py --run <run-directory>`.
+It loads the existing Limbo save state, checks active shared-GPU gameplay without
+new normal-frame readbacks, actual overlay pixels, pause/refresh, one screenshot
+readback, internal scaling, and restart/load with a new producer queue. The
+diagnostic executor uses the same host consumer as UWP and an offscreen D3D11
+target on a private desktop; it does not activate XAML or install the package.
+Diagnostic PNG captures intentionally read back the host output. `frame-times.csv`
+records both CPU-fallback and GPU-host deliveries through the same writer.
+
 ## Branches
 
 - `main`: console-tested work only. Packages are published on the Releases page.
 - `claude/*`: work in progress, reaches main through PRs.
+
+
+### Atualização incremental de samplers e programas D3D12
+
+O backend nativo mantém os descritores de ambiente de textura entre draws. Resolve
+apenas as unidades referenciadas pelos metadados dos programas, usando
+`fragment_textures_dirty` e `vertex_textures_dirty` existentes. Uma mudança invalida
+somente o estágio correspondente; os dirty bits de ucode e de estado de controle
+continuam sendo consumidos pelo núcleo RSX. Texturas ainda não referenciadas mantêm
+seus bits até o uso. Trocar o contexto descarta seus descritores de ambiente.
+
+A presença e as dimensões guest/MSAA de uma superfície são revalidadas mesmo sem
+escrita de registrador. Uploads, invalidações de memória, feedback de attachments,
+conversões e descritores GPU continuam no caminho existente de upload. A escala
+interna continua usando dimensões guest para as coordenadas normalizadas.
+
+Como o núcleo consome os bits antes do upload, cada binding CPU retém a invalidação
+pendente do sampler até decodificar seus registradores. Os overrides de anisotropia,
+LOD e strict mode continuam participando da chave de reutilização já existente.
+
+`menu-runtime.json` e os diagnósticos gráficos expõem `sampler_resolves`,
+`sampler_state_updates`, `sampler_state_reuses`, `fragment_sampler_invalidations`
+e `vertex_sampler_invalidations`. Para validar o efeito real em uma sessão Limbo
+iniciada por `gameplay.py --gpu-presentation --native-overlays`, com save slot 1:
+
+```powershell
+python scripts/diagnostics/gpu_presentation_effects.py --run <sessao> --incremental-state
+```
+
+O teste confirma reutilização durante gameplay, sampler GPU realmente ligado em
+16x, pixels do overlay, pausa, screenshot, escala interna de 200% e restart/load.
+Ele usa controle virtual e desktop privado, sem instalar pacote nem certificado.
+O destino offscreen no Windows não certifica ativação XAML nem hardware Xbox;
+Limbo também não certifica programas que usam texturas de vértices ou MSAA.
+
+
+### Blits em cache e oclusão GPU D3D12
+
+O decoder NV3089 preserva as dependências de relatórios ZCULL, mas permite adiar
+a leitura de superfícies para CPU quando o backend garante o blit GPU. O preflight
+nativo processa acessos CPU e invalidações pendentes antes da reserva de memória.
+Sem um caminho GPU garantido, a barreira de leitura roda antes de tomar a reserva.
+Outros backends continuam usando a barreira e o callback de blit existentes.
+
+O D3D12 conecta o cache de render targets às heurísticas comuns
+`blit_engine_helpers::configure_transfer_mode`. Acelera operações entre superfícies
+coloridas em cache com pitch e formato compatíveis: ARGB8/RGB565, cópia direta,
+escala nearest/linear, clipping, conversão e sobreposição via snapshot GPU. O
+pipeline e o root signature são reutilizados. Escritas invalidam caches de texturas
+e aliases e mantêm a proteção/coerência guest existente. As coordenadas consideram
+a escala interna. Destinos não presentes no cache, depth, MSAA, swizzle e espelhos
+continuam no fallback; isto amplia a integração comum e não migra integralmente o
+cache nativo para o template `rsx::texture_cache` usado por Vulkan.
+
+O backend implementa `occlusion_query_provider` do ZCULL comum com query heaps
+D3D12, `ResolveQueryData` e fences. Mede cada draw guest, excluindo clears, blits e
+overlays. Resultados de segmentos são somados por query/contexto; o pool só recicla
+índices após o consumidor e a GPU liberarem o slot. A notificação de submissão usa
+as listas realmente executadas, incluindo prefixos e tails. Só os oito bytes de
+cada resultado são mapeados após a conclusão, sem baixar o depth buffer. O controle
+condicional continua no mecanismo comum do RSX; não é anunciado suporte nativo a
+predication. Uma query guest impede a substituição experimental de segmentos
+originais por passes temporais, preservando sua medição.
+
+Diagnósticos: `blit_attempts`, `blit_gpu_copies`, `blit_gpu_scaled`, `blit_cache_hits`,
+`blit_cpu_fallbacks`, `surface_readback_bytes` (coerência), `occlusion_queries`,
+`occlusion_segments`, `occlusion_results`, `occlusion_waits`,
+`occlusion_readback_bytes`, `occlusion_zero_results`.
+
+Teste de componente com debug layer: alvo `d3d12_blit_query_test` em
+`uwp/d3d12-check`. Verifica RGB/alpha em RGBA/BGRA, RGB565, filtragem, clipping,
+snapshot sobreposto, consultas visíveis/ocultas pelo depth e fences de listas
+independentes. Para gameplay isolada do Limbo, execute
+`gpu_presentation_effects.py --run <sessao> --incremental-state --gpu-cache`.
+O arquivo `gpu-cache-observation.json` distingue atividade real do guest de caminhos
+que o jogo não exercitou; a mera existência de um contador não certifica efeito.
