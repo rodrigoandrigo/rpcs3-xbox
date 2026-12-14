@@ -345,8 +345,23 @@ run directory. The test audio mastering voice is muted after mixing, without
 changing the user's endpoint volume. Notification producer events are explicitly
 diagnostic; trophies, RPCN online actions, and other absent guest events are not
 certified. Offscreen tests do not validate packaged XAML focus or Xbox display
-synchronization. Native internal resolution scaling is unavailable and disabled
-in the menu; output Nearest, Bilinear and FSR1 scaling remain available.
+synchronization. Native internal resolution scaling now applies when gameplay
+resumes: color/depth allocations, viewport/scissor and pixel coordinates scale
+together, while guest addresses and pitches retain their original dimensions.
+The threshold excludes small surfaces by their largest dimension, matching the
+common RSX scaling policy; strict rendering retains 100%. CPU transfers resample
+per pixel and preserve MSAA sample indices and stencil bits. Output Nearest,
+Bilinear and FSR1 scaling are independent of the internal scale.
+
+Run `scripts/diagnostics/resolution_scale_effects.py --run <run-directory>
+--gameplay-evidence <reviewed-gameplay-frame>` after the player has stood up.
+It changes the real pause-menu controls through 100/200/50/150/100%, downloads
+actual GPU surfaces, checks physical versus guest dimensions and nonblank pixels,
+keeps the output canvas fixed at 1920x1080, checks small-surface thresholds, and
+performs save/load at 200%. It reuses the same private-desktop virtual-input
+session and never installs anything. GPU readbacks and resampling during this
+diagnostic are not a performance benchmark. `d3d12_resolution_scale_test` also
+checks color/depth/stencil restoration and 1/2/4-sample transfers on the GPU.
 
 ## Branches
 

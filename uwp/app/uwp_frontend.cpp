@@ -527,6 +527,13 @@ namespace uwp_frontend
 			std::string pending; // the saved value the running game doesn't use yet
 		};
 
+		bool setting_requires_restart(const setting_item& item)
+		{
+			const bool native_scale=g_cfg.video.renderer==video_renderer::d3d12&&
+				(item.node==&g_cfg.video.resolution_scale_percent||item.node==&g_cfg.video.min_scalable_dimension);
+			return item.on_restart&&!native_scale;
+		}
+
 		struct modal
 		{
 			std::string title;
@@ -1906,12 +1913,12 @@ namespace uwp_frontend
 			std::vector<std::string> values = item.values.empty() ? item.node->to_list() : item.values;
 			if (values.empty())
 				return;
-			const std::string cur = item.on_restart && g_in_game && !item.pending.empty()
+			const std::string cur = setting_requires_restart(item) && g_in_game && !item.pending.empty()
 				? item.pending : item.node->to_string();
 			auto it = std::find(values.begin(), values.end(), cur);
 			int idx = it == values.end() ? 0 : static_cast<int>(it - values.begin()) + dir;
 			idx = (idx + static_cast<int>(values.size())) % static_cast<int>(values.size());
-			if (item.on_restart && g_in_game)
+			if (setting_requires_restart(item) && g_in_game)
 			{
 				if (save_setting_for_next_boot(item.node, values[idx]))
 					item.pending = values[idx];
@@ -3315,12 +3322,9 @@ namespace uwp_frontend
 			// The pause menu: what RPCS3's home menu changes while a game runs. The Settings tab shows the rest.
 			v.in_game = item.pause;
 			v.pause_only = item.pause;
+            if(!setting_requires_restart(item)&&item.on_restart)v.note="Native D3D12 applies internal scaling when gameplay resumes. Small surfaces are excluded by the threshold; strict rendering uses 100%.";
 			v.section = item.section;
-			if(g_cfg.video.renderer==video_renderer::d3d12&&(item.node==&g_cfg.video.resolution_scale_percent||item.node==&g_cfg.video.min_scalable_dimension))
-			{
-				v.enabled=false;
-				v.note="Native D3D12 currently renders at the game's original internal resolution. Internal resolution scaling is unavailable; output scaling remains available.";
-			}
+
 			return v;
 		}
 
@@ -3715,7 +3719,7 @@ namespace uwp_frontend
 		const std::vector<std::string> values = setting_values(item);
 		if (!item.node || value_index >= values.size())
 			return;
-		if (item.on_restart && g_in_game)
+		if (setting_requires_restart(item) && g_in_game)
 		{
 			const std::string& shown = item.pending.empty() ? item.node->to_string() : item.pending;
 			if (shown != values[value_index] && save_setting_for_next_boot(item.node, values[value_index]))
@@ -4049,7 +4053,7 @@ namespace uwp_frontend
             auto& item=items[i];if(!item.pause||!item.node)continue;
             const auto v=to_setting_view(item);
             if(!first)out+=",";first=false;
-            out+=fmt::format("{\"index\":%u,\"label\":\"%s\",\"section\":\"%s\",\"current\":%u,\"enabled\":%s,\"restart_only\":%s,\"values\":[",i,item.label,item.section,v.current,v.enabled?"true":"false",item.on_restart?"true":"false");
+            out+=fmt::format("{\"index\":%u,\"label\":\"%s\",\"section\":\"%s\",\"current\":%u,\"enabled\":%s,\"restart_only\":%s,\"values\":[",i,item.label,item.section,v.current,v.enabled?"true":"false",setting_requires_restart(item)?"true":"false");
             for(u32 n=0;n<v.values.size();++n){if(n)out+=",";out+="\""+v.values[n]+"\"";}
             out+="]}";
         }
@@ -4069,7 +4073,7 @@ namespace uwp_frontend
             for(const auto& value:values)ensure(node->from_string(value));
             ensure(node->from_string(original));
             if(count++)report+=",";
-            report+=fmt::format("{\"label\":\"%s\",\"values\":%u,\"restart_only\":%s}",item.label,values.size(),item.on_restart?"true":"false");
+            report+=fmt::format("{\"label\":\"%s\",\"values\":%u,\"restart_only\":%s}",item.label,values.size(),setting_requires_restart(item)?"true":"false");
         }
         report+="]";
         ui_log.success("PAUSE_SETTINGS_SCHEMA_PASS: %u settings; every advertised value parsed in isolated config",count);
