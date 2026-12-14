@@ -104,7 +104,7 @@ class Suite:
             lines.append('| '+ ' | '.join(map(clean,[label,result['status'],result['detail']]))+' |')
         lines+=['','PASS_OBSERVED_EFFECT requires a consumer, pixel, PCM, topology or timing assertion. A changed configuration is insufficient.',
                 'Sampler descriptor changes do not guarantee a visible improvement for textures without suitable mipmaps. Diagnostic notification events are not real compiler, trophy or RPCN operations.',
-                'Internal resolution scaling is unsupported and disabled, not implemented by this change. VSync has GPU component policy checks only; packaged/Xbox display synchronization remains unverified.','']
+                'Internal scaling is checked by resolution_scale_effects.py when available; unsupported controls are never a functional PASS. VSync has GPU component policy checks only; packaged/Xbox display synchronization remains unverified.','']
         (self.root/'menu-effects-review.md').write_text('\n'.join(lines),encoding='utf-8')
     @staticmethod
     def values(phase,topic,key):
@@ -145,6 +145,9 @@ class Suite:
         else:self.record('Texture LOD bias','NO_MIP_EFFECT_OBSERVED','Limbo samplers in this window may have no mip chain; not certified by configuration change',[a,b])
         a,b=self.pair('VSync',0,2)
         self.record('VSync','HOST_DISPLAY_NOT_EXERCISED','Offscreen game publication has no DXGI swapchain; queue policy component test passes, Xbox/packaged display synchronization remains unverified',[a,b])
+        if self.bylabel['Resolution scale'].get('enabled',True):
+            from resolution_scale_effects import run
+            run(self)
     def overlays(self):
         a,b=self.pair('Stats overlay',0,1)
         self.check('Stats overlay',a['image']['colored_pixels']==0 and b['image']['colored_pixels']>100,'Actual overlay pixels disappear and return',[a,b])

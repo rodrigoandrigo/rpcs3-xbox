@@ -30,7 +30,7 @@ def main():
         lines.append(f'- [Relatório detalhado e capturas: {root.name}]({(root/"menu-effects-review.json").as_posix()})')
     lines+=['','Mudanças no descritor de sampler não garantem diferença visual em texturas sem mipmaps apropriados.',
             'As notificações de compilação/pressão/limitador usam eventos diagnósticos nos produtores reais; não representam compilação ou troféu real.',
-            'Escala interna de resolução continua indisponível e foi desativada no menu nativo; a escala de saída está implementada.',
+            'A escala interna requer evidência de resolution_scale_effects.py; estados de indisponibilidade não são aprovação funcional.',
             'VSync tem teste de política de apresentação; falta confirmação de sincronização física no Xbox.','']
     a.output.with_suffix('.md').write_text('\n'.join(lines),encoding='utf-8')
     print(json.dumps(counts,indent=2))
