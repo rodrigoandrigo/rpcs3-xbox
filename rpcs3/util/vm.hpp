@@ -70,6 +70,12 @@ namespace utils
 	// shm::lazy_commit). Returns true if the range touched such a view. Always false elsewhere.
 	bool memory_commit_lazy(const void* pointer, usz size);
 
+#if defined(_WIN32) && defined(RPCS3_UWP)
+	// Preflight a mapped sudo view before a multi-page write. If lazy
+	// commit fails, the caller must not start writing guest bytes.
+	bool memory_prepare_sudo_write(const void* pointer, usz size);
+#endif
+
 	// memset to 0, except that UWP leaves lazily committed pages that were never touched alone.
 	void memory_zero(void* pointer, usz size);
 

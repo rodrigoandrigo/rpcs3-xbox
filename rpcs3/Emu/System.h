@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <set>
@@ -18,6 +19,13 @@ void init_fxo_for_exec(utils::serial*, bool);
 enum class video_renderer;
 
 class spu_thread;
+
+namespace rsx
+{
+	struct frame_capture_data;
+	struct context;
+	class thread;
+}
 
 template <typename T>
 class named_thread;
@@ -378,6 +386,13 @@ public:
 	game_boot_result BootGame(const std::string& path, const std::string& title_id = "", bool direct = false, cfg_mode config_mode = cfg_mode::custom, const std::string& config_path = "", const std::optional<std::string>& db_config = std::nullopt);
 	bool BootRsxCapture(const std::string& path);
 
+	// Diagnostic entry point for synthetic captures. Callback runs on the replay
+	// CPU thread once the RSX front-end has consumed the stream. GPU visibility
+	// for exported resources is a separate, backend-synchronized operation.
+	bool BootRsxCaptureOnce(std::unique_ptr<rsx::frame_capture_data> frame,
+		std::function<void(rsx::thread&, rsx::context&)> completion,
+		std::optional<video_renderer> renderer = {}, bool guest_surface_writeback = false);
+
 	// Boots a minimal shell (no PS3 executable) that hosts the RSX-overlay-based Big Picture Mode game grid.
 	bool BootBigPictureMode();
 	// Cancel any pending return to Big Picture Mode, e.g. when a game is booted manually and bypasses the shell.
@@ -398,6 +413,10 @@ public:
 	}
 
 private:
+	bool StartRsxReplay(std::unique_ptr<rsx::frame_capture_data> frame,
+		std::function<void(rsx::thread&, rsx::context&)> completion,
+		std::optional<video_renderer> renderer = {}, bool guest_surface_writeback = false);
+
 	struct savestate_stage
 	{
 		bool prepared = false;

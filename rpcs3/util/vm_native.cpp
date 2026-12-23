@@ -702,6 +702,32 @@ namespace utils
 		return found;
 	}
 
+	bool memory_prepare_sudo_write(const void* pointer, usz size)
+	{
+		if (!size)
+			return false;
+		// The existing helper returns false both for an already committed
+		// range and on failure. Check native state after the attempt.
+		memory_commit_lazy(pointer, size);
+		const u64 begin = reinterpret_cast<u64>(pointer);
+		const u64 end = begin + size;
+		for (u64 addr = begin; addr < end;)
+		{
+			::MEMORY_BASIC_INFORMATION mem{};
+			if (!::VirtualQuery(reinterpret_cast<const void*>(addr), &mem, sizeof(mem)) ||
+				mem.State != MEM_COMMIT || (mem.Protect & PAGE_GUARD))
+				return false;
+			const auto protection = mem.Protect & 0xff;
+			if (protection != PAGE_READWRITE && protection != PAGE_EXECUTE_READWRITE)
+				return false;
+			const u64 next = reinterpret_cast<u64>(mem.BaseAddress) + mem.RegionSize;
+			if (next <= addr)
+				return false;
+			addr = next;
+		}
+		return true;
+	}
+
 	// memory_protect for a range with lazily committed pages: pages nobody touched yet stay
 	// reserved when they become read-write (the fault handler commits them read-write), and
 	// when they become inaccessible because they are freed (keep_reserved); other protections

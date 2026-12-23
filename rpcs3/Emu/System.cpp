@@ -20,6 +20,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPURecompiler.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/Utils/rsx_serde.hpp"
 #include "Emu/Cell/lv2/sys_process.h"
 #include "Emu/Cell/lv2/sys_sync.h"
@@ -903,7 +904,32 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	}
 
 	load(*frame);
+	return StartRsxReplay(std::move(frame), {});
+}
 
+bool Emulator::BootRsxCaptureOnce(std::unique_ptr<rsx::frame_capture_data> frame,
+	std::function<void(rsx::thread&, rsx::context&)> completion,
+	std::optional<video_renderer> renderer, bool guest_surface_writeback)
+{
+	if (!frame || !completion || m_state != system_state::stopped || m_restrict_emu_state_change)
+	{
+		return false;
+	}
+
+	if (renderer && rsx::resolve_render_backend_type(*renderer) != *renderer)
+	{
+		sys_log.error("Requested RSX replay backend is unavailable");
+		return false;
+	}
+
+	m_state = system_state::loading;
+	return StartRsxReplay(std::move(frame), std::move(completion), renderer, guest_surface_writeback);
+}
+
+bool Emulator::StartRsxReplay(std::unique_ptr<rsx::frame_capture_data> frame,
+	std::function<void(rsx::thread&, rsx::context&)> completion,
+	std::optional<video_renderer> renderer, bool guest_surface_writeback)
+{
 	if (frame->magic != rsx::c_fc_magic)
 	{
 		m_state = system_state::stopped;
@@ -945,6 +971,18 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	m_ar.reset();
 
 	Init();
+	if (renderer)
+		g_cfg.video.renderer.set(*renderer);
+	if (guest_surface_writeback)
+	{
+		g_cfg.video.resolution_scale_percent.set(100);
+		g_cfg.video.write_color_buffers.set(true);
+		g_cfg.video.write_depth_buffer.set(true);
+		g_cfg.video.read_color_buffers.set(true);
+		g_cfg.video.read_depth_buffer.set(true);
+		g_cfg.video.disable_zcull_queries.set(false);
+		g_cfg.video.multithreaded_rsx.set(false);
+	}
 	g_cfg.video.disable_on_disk_shader_cache.set(true);
 
 	vm::init();
@@ -970,7 +1008,7 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	m_state = system_state::starting;
 	m_state.notify_all();
 
-	ensure(g_fxo->init<named_thread<rsx::rsx_replay_thread>>("RSX Replay", std::move(frame)));
+	ensure(g_fxo->init<named_thread<rsx::rsx_replay_thread>>("RSX Replay", std::move(frame), std::move(completion)));
 
 	return true;
 }

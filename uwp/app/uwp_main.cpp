@@ -10,6 +10,8 @@
 
 #include "stdafx.h"
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <winsock2.h>
 #include <fileapifromapp.h>
 #include <d3d12sdklayers.h>
@@ -37,7 +39,6 @@
 #include "uwp_firmware.h"
 #include "Crypto/unpkg.h"
 #include "Loader/PSF.h"
-#include <cstdlib>
 #include <psapi.h>
 #endif
 
@@ -76,6 +77,11 @@
 #endif
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/RSXThread.h"
+#ifndef RPCS3_UWP_GAMEPLAY_TEST
+#include "Emu/RSX/Capture/rsx_replay.h"
+#include "Emu/Cell/lv2/sys_rsx.h"
+#include "Emu/Memory/vm.h"
+#endif
 #include "Emu/Cell/timers.hpp"
 #ifdef HAVE_VULKAN
 #include "Emu/RSX/VK/VKGSRender.h"
@@ -164,6 +170,7 @@ namespace
 	};
 
 	atomic_t<shell_state> g_state{shell_state::booting};
+	atomic_t<bool> g_rsx_parity_launch{false};
 
 	// Output size of the emulated display; matches the CoreWindow swapchain.
 	constexpr u32 c_display_width = 1920;
@@ -1045,10 +1052,139 @@ bool gpu_presentation_allowed();
 void update_diagnostic_gpu(ID3D11Device*,ID3D11DeviceContext*,bool,std::vector<u8>&);
 #include "uwp_gameplay_session.inc"
 #endif
+#ifndef RPCS3_UWP_GAMEPLAY_TEST
+	DWORD run_rsx_parity(const std::string& dir)
+	{
+		const auto status = [&](std::string_view text)
+		{
+			fs::pending_file out(dir + "status.txt");
+			if (!out.file || out.file.write(text.data(), text.size()) != text.size() || !out.commit(false))
+			{
+				sys_log.error("UWP RSX parity: could not write status: %s", text);
+				return 1u;
+			}
+			return text == "ok\n" ? 0u : 1u;
+		};
+		if (fs::exists(dir + "status.txt") || fs::exists(dir + "fifo-reference.bin") || fs::exists(dir + "pitched-clear.bin"))
+		{
+			sys_log.error("UWP RSX parity: remove previous results before arming another request");
+			return 1;
+		}
+		if (!fs::rename(dir + "request.bin", dir + "active.bin", false))
+			return status("could-not-claim-request\n");
+
+		std::vector<u8> data;
+		{
+			const fs::file in(dir + "active.bin");
+			if (!in)
+				return status("invalid-request\n");
+			const u64 size = in.size();
+			if (size != 8 && size != rsx::parity_clear_request_bytes)
+				return status("invalid-request\n");
+			data.resize(static_cast<usz>(size));
+			if (in.read(data.data(), data.size()) != data.size())
+				return status("invalid-request\n");
+		}
+		const bool clear = data.size() == rsx::parity_clear_request_bytes;
+		const auto read_le = [&](usz i)
+		{
+			return u32{data[i]} | (u32{data[i + 1]} << 8) | (u32{data[i + 2]} << 16) | (u32{data[i + 3]} << 24);
+		};
+		const u32 first = read_le(0), final = read_le(4);
+		if (!clear && (first == final || final == 0xffffffffu))
+			return status("invalid-references\n");
+		auto capture = clear ? rsx::make_pitched_clear_replay(data) : rsx::make_fifo_reference_replay(first, final);
+
+		// Diagnostic launch does not initialize telemetry or the game menu.
+		g_emu_callbacks.on_run = [](bool) { g_state = shell_state::running; };
+		g_emu_callbacks.on_stop = []()
+		{
+			if (g_state != shell_state::failed)
+				g_state = shell_state::finished;
+		};
+		auto completed = std::make_shared<atomic_t<u32>>(0);
+		if (!Emu.BootRsxCaptureOnce(std::move(capture),
+			[completed, dir, final, clear](rsx::thread& render, rsx::context& context)
+			{
+				const auto save = [&](const std::string& name, std::span<const u8> bytes)
+				{
+					fs::pending_file out(dir + name);
+					return out.file && out.file.write(bytes.data(), bytes.size()) == bytes.size() && out.commit(false);
+				};
+				if (clear)
+				{
+					const auto result = rsx::collect_pitched_clear_result(render, context);
+					*completed = result.empty() ? 4u : (save("pitched-clear.bin", result) ? 1u : 3u);
+					return;
+				}
+				const u32 value = vm::_ptr<RsxDmaControl>(render.dma_address)->ref;
+				const std::array<u8, 4> result{static_cast<u8>(value), static_cast<u8>(value >> 8),
+					static_cast<u8>(value >> 16), static_cast<u8>(value >> 24)};
+				*completed = save("fifo-reference.bin", result) ? (value == final ? 1u : 2u) : 3u;
+			}, video_renderer::d3d12, clear))
+			return status("d3d12-boot-failed\n");
+
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+		while (!completed->load() && g_state != shell_state::failed && std::chrono::steady_clock::now() < deadline)
+		{
+			run_main_thread_queue();
+			Sleep(10);
+		}
+
+		// Stop on the emulator's owning thread, not in its replay callback.
+		const u32 result = completed->load();
+		const bool failed = g_state == shell_state::failed;
+		Emu.Kill(false);
+		switch (result)
+		{
+		case 1: return status(failed ? "emulation-failed\n" : "ok\n");
+		case 2: return status("fifo-reference-mismatch\n");
+		case 3: return status("artifact-write-failed\n");
+		case 4: return status("surface-sync-failed\n");
+		default: return status(failed ? "emulation-failed\n" : "timeout\n");
+		}
+	}
+#endif
+
 	DWORD WINAPI emulator_thread(void*)
 	{
 		{
 			g_local_dir = get_local_state_dir();
+			bool rsx_parity_launch = false;
+#ifndef RPCS3_UWP_GAMEPLAY_TEST
+			if (!g_local_dir.empty() && fs::is_file(g_local_dir + "rsx-parity/request.bin"))
+			{
+				rsx_parity_launch = true;
+				g_rsx_parity_launch = true;
+				g_local_dir += "rsx-parity/";
+			}
+#endif
+
+			// Same profiler as desktop, enabled explicitly from LocalState.
+			if (!g_local_dir.empty() && !rsx_parity_launch && !std::getenv("RSX_PARITY_PROFILE_FILE"))
+			{
+				if (const fs::file mode(g_local_dir + "rsx-frame-profile"); mode && mode.size() <= 32)
+				{
+					const std::string value = fmt::trim(mode.to_string(), " \t\r\n");
+					if (value == "counters" || value == "timed")
+					{
+						_putenv_s("RSX_PARITY_PROFILE_FILE", (g_local_dir + "rsx-frame-profile.csv").c_str());
+						_putenv_s("RSX_PARITY_PROFILE_MODE", value.c_str());
+					}
+				}
+			}
+
+			if (!g_local_dir.empty() && !rsx_parity_launch && !std::getenv("RSX_D3D12_CAPABILITIES_FILE") &&
+				fs::is_file(g_local_dir + "rsx-d3d12-capabilities"))
+			{
+				_putenv_s("RSX_D3D12_CAPABILITIES_FILE", (g_local_dir + "rsx-d3d12-capabilities.json").c_str());
+			}
+
+			if (!g_local_dir.empty() && !rsx_parity_launch && !std::getenv("RSX_D3D12_LAZY_CONTEXT_SURFACES") &&
+				fs::is_file(g_local_dir + "rsx-eager-context-surfaces"))
+			{
+				_putenv_s("RSX_D3D12_LAZY_CONTEXT_SURFACES", "0");
+			}
 
 			// Desktop RPCS3 starts Winsock in main(); without it every guest socket call fails
 			// with WSANOTINITIALISED (10093), which sys_net treats as fatal (seen in the XMB).
@@ -1068,7 +1204,12 @@ void update_diagnostic_gpu(ID3D11Device*,ID3D11DeviceContext*,bool,std::vector<u
 			}
 			g_android_executable_dir = get_package_dir();
 			g_android_config_dir = g_local_dir + "rpcs3/";
-			const std::string storage_note = choose_cache_dir();
+			if (rsx_parity_launch)
+			{
+				g_android_cache_dir = g_local_dir + "cache/";
+				rpcs3::utils::g_uwp_savestates_dir = g_local_dir + "savestates/";
+			}
+			const std::string storage_note = rsx_parity_launch ? "isolated RSX parity workspace" : choose_cache_dir();
 			fs::create_path(g_android_config_dir);
 			fs::create_path(g_android_cache_dir);
 
@@ -1117,7 +1258,8 @@ void update_diagnostic_gpu(ID3D11Device*,ID3D11DeviceContext*,bool,std::vector<u
 			// a TTY-heavy test program until the app was killed, and slowly in every game.
 			logs::set_init({});
 			sys_log.always()("UWP: %s", storage_note);
-			sys_log.always()("UWP: %s", place_hdd());
+			if (!rsx_parity_launch)
+				sys_log.always()("UWP: %s", place_hdd());
 
 			// Any fatal log line (e.g. a dying RSX thread, which doesn't stop the emulator) turns the screen red.
 			// Except the patch engine's (PAT): it logs a broken user patch.yml as fatal, skips that file and the
@@ -1135,6 +1277,7 @@ void update_diagnostic_gpu(ID3D11Device*,ID3D11DeviceContext*,bool,std::vector<u
 								g_fatal_text = fmt::format("%s%s", prefix, text.substr(0, 600));
 						}
 						g_state = shell_state::failed;
+						if (!g_rsx_parity_launch.load())
 						uwp_telemetry::on_fatal(fmt::format("%s%s", prefix, text.substr(0, 600)));
 					}
 				}
@@ -1196,6 +1339,14 @@ void update_diagnostic_gpu(ID3D11Device*,ID3D11DeviceContext*,bool,std::vector<u
 			Emu.SetHeadless(false); // headless mode would force the null renderer
 			Emu.SetUsr("00000001");
 			Emu.Init();
+#ifndef RPCS3_UWP_GAMEPLAY_TEST
+			if (rsx_parity_launch)
+			{
+				const DWORD result = run_rsx_parity(g_local_dir);
+				g_state = result ? shell_state::failed : shell_state::finished;
+				return result;
+			}
+#endif
 
 			// Preserve the renderer saved by Settings. Marker files are explicit
 			// diagnostic overrides; do not overwrite the user's choice each launch.

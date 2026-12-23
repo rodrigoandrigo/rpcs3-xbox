@@ -1,6 +1,7 @@
 // Qt6 frontend implementation for rpcs3. Known to work on Windows, Linux, Mac
 // by Sacha Refshauge, Megamouse and flash-fire
 
+#include <array>
 #include <iostream>
 #include <chrono>
 #include <clocale>
@@ -23,6 +24,12 @@
 #include "rpcs3qt/uuid.h"
 
 #include "headless_application.h"
+#include "Emu/System.h"
+#include "Emu/system_config_types.h"
+#include "Emu/Cell/lv2/sys_rsx.h"
+#include "Emu/Memory/vm.h"
+#include "Emu/RSX/Capture/rsx_replay.h"
+#include "Emu/RSX/RSXThread.h"
 #include "Utilities/sema.h"
 #include "Utilities/date_time.h"
 #include "util/console.h"
@@ -412,6 +419,10 @@ constexpr auto arg_installpkg     = "installpkg";
 constexpr auto arg_savestate      = "savestate";
 constexpr auto arg_last_savestate = "last-savestate";
 constexpr auto arg_rsx_capture    = "rsx-capture";
+constexpr auto arg_rsx_fifo_case  = "rsx-parity-fifo";
+constexpr auto arg_rsx_clear_case = "rsx-parity-clear";
+constexpr auto arg_rsx_case_out   = "rsx-parity-output";
+constexpr auto arg_rsx_case_gpu   = "rsx-parity-renderer";
 constexpr auto arg_timer          = "high-res-timer";
 constexpr auto arg_verbose_curl   = "verbose-curl";
 constexpr auto arg_any_location   = "allow-any-location";
@@ -842,6 +853,14 @@ int run_rpcs3(int argc, char** argv)
 	parser.addOption(last_savestate_option);
 	const QCommandLineOption rsx_capture_option(arg_rsx_capture, "Path for directly loading an rsx capture.", "path", "");
 	parser.addOption(rsx_capture_option);
+	const QCommandLineOption rsx_fifo_case_option(arg_rsx_fifo_case, "Run the single-pass RSX FIFO reference case.", "first,final");
+	const QCommandLineOption rsx_clear_case_option(arg_rsx_clear_case, "Run an isolated pitched RSX surface clear from a binary case.", "path");
+	const QCommandLineOption rsx_case_out_option(arg_rsx_case_out, "New file for the RSX parity result.", "path");
+	const QCommandLineOption rsx_case_gpu_option(arg_rsx_case_gpu, "Renderer for the RSX parity case: vulkan or d3d12.", "renderer");
+	parser.addOption(rsx_fifo_case_option);
+	parser.addOption(rsx_clear_case_option);
+	parser.addOption(rsx_case_out_option);
+	parser.addOption(rsx_case_gpu_option);
 	parser.addOption(QCommandLineOption(arg_q_debug, "Log qDebug to RPCS3.log."));
 	parser.addOption(QCommandLineOption(arg_error, "For internal usage."));
 	parser.addOption(QCommandLineOption(arg_updating, "For internal usage."));
@@ -1222,6 +1241,87 @@ int run_rpcs3(int argc, char** argv)
 				{
 					report_fatal_error(fmt::format("Booting savestate '%s' failed!\n\nReason: %s", path, error));
 				}
+			}
+		});
+	}
+	else if (parser.isSet(arg_rsx_clear_case))
+	{
+		const auto gpu = parser.value(rsx_case_gpu_option);
+		const std::string output = parser.value(rsx_case_out_option).toStdString();
+		if (!s_no_gui || parser.isSet(arg_headless) || parser.isSet(arg_rsx_fifo_case) ||
+			output.empty() || (gpu != QStringLiteral("vulkan") && gpu != QStringLiteral("d3d12")))
+		{
+			report_fatal_error("RSX parity clear requires --no-gui, one case, an explicit renderer, and a new output file.");
+		}
+		std::array<u8, rsx::parity_clear_request_bytes> request{};
+		{
+			const fs::file input(parser.value(rsx_clear_case_option).toStdString());
+			if (!input || input.size() != request.size() || input.read(request.data(), request.size()) != request.size())
+				report_fatal_error("RSX parity clear request has invalid size or could not be read.");
+		}
+		const video_renderer renderer = gpu == QStringLiteral("vulkan") ? video_renderer::vulkan : video_renderer::d3d12;
+		Emu.CallFromMainThread([request, output, renderer]()
+		{
+			if (!Emu.BootRsxCaptureOnce(rsx::make_pitched_clear_replay(request),
+				[output](rsx::thread& rsx_thread, rsx::context& context)
+				{
+					const auto data = rsx::collect_pitched_clear_result(rsx_thread, context);
+					const bool saved = [&]()
+					{
+						if (data.empty())
+							return false;
+						fs::pending_file file(output);
+						return file.file && file.file.write(data.data(), data.size()) == data.size() && file.commit(false);
+					}();
+					Emu.CallFromMainThread([saved]()
+					{
+						if (!saved)
+							report_fatal_error("Could not synchronize or export the RSX parity clear result.");
+						Emu.Quit(true);
+					});
+				}, renderer, true))
+				report_fatal_error("Could not boot the RSX parity clear replay.");
+		});
+	}
+	else if (parser.isSet(arg_rsx_fifo_case))
+	{
+		const QStringList values = parser.value(rsx_fifo_case_option).split(',');
+		const auto gpu = parser.value(rsx_case_gpu_option);
+		const std::string output = parser.value(rsx_case_out_option).toStdString();
+		bool ok_first = false, ok_final = false;
+		const u32 first = values.value(0).toUInt(&ok_first, 10);
+		const u32 final = values.value(1).toUInt(&ok_final, 10);
+		if (!s_no_gui || parser.isSet(arg_headless) || values.size() != 2 || !ok_first || !ok_final || first == final || final == 0xffffffffu ||
+			output.empty() || (gpu != QStringLiteral("vulkan") && gpu != QStringLiteral("d3d12")))
+		{
+			report_fatal_error("RSX parity FIFO requires --no-gui, two distinct references, a renderer, and a new output file.");
+		}
+
+		const video_renderer renderer = gpu == QStringLiteral("vulkan") ? video_renderer::vulkan : video_renderer::d3d12;
+		Emu.CallFromMainThread([first, final, output, renderer]()
+		{
+			if (!Emu.BootRsxCaptureOnce(rsx::make_fifo_reference_replay(first, final),
+				[output](rsx::thread& rsx_thread, rsx::context&)
+				{
+					// Same DMA control block read as the one NV406E_SET_REFERENCE writes.
+					const u32 value = vm::_ptr<RsxDmaControl>(rsx_thread.dma_address)->ref;
+					const std::array<u8, 4> data{
+						static_cast<u8>(value), static_cast<u8>(value >> 8),
+						static_cast<u8>(value >> 16), static_cast<u8>(value >> 24)};
+					const bool saved = [&]()
+					{
+						const fs::file file(output, fs::write_new);
+						return file && file.write(data.data(), data.size()) == data.size();
+					}();
+					Emu.CallFromMainThread([saved]()
+					{
+						if (!saved)
+							report_fatal_error("Could not write the RSX parity FIFO artifact.");
+						Emu.Quit(true);
+					});
+				}, renderer))
+			{
+				report_fatal_error("Could not boot the single-pass RSX parity replay.");
 			}
 		});
 	}
