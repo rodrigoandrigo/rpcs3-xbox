@@ -63,6 +63,52 @@ namespace vm
 	// Pointers to shared memory mirror or zeros for "normal" memory
 	alignas(4096) atomic_t<u64> g_shmem[65536]{0};
 
+	// Runtime only, independent of GPU-visible IO mappings. Keep the
+	// counters across vm::init so a reused VA cannot revive an old stamp.
+	static constexpr u32 backing_bucket_bytes = 1u << mapped_range_pin::backing_shift;
+	static constexpr u32 backing_bucket_count = 1u << (32 - mapped_range_pin::backing_shift);
+	static atomic_t<u64> g_backing_revisions[backing_bucket_count]{};
+	static atomic_t<u32> g_shareable_backing_pages[backing_bucket_count]{};
+	static constexpr u32 video_page_shift = mapped_range_pin::video_backing_shift;
+	static constexpr u32 video_page_count = mapped_range_pin::video_backing_size >> video_page_shift;
+	static atomic_t<u64> g_video_backing_revisions[video_page_count]{};
+
+	static atomic_t<u64> g_backing_mapping_revision{};
+
+	u64 backing_mapping_revision() noexcept
+	{
+		return g_backing_mapping_revision.load();
+	}
+
+	static void update_backing_mapping(u32 addr, u32 size, bool shareable, bool map)
+	{
+		// VM map/unmap calls this under their writer protocol; each source
+		// still needs its own reader pin for stability while copying.
+		g_backing_mapping_revision += 1;
+		const u64 end = u64(addr) + size;
+		const u64 video_base = mapped_range_pin::video_backing_base;
+		const u64 video_end = video_base + mapped_range_pin::video_backing_size;
+		for (u64 begin = std::max<u64>(addr, video_base); begin < std::min(end, video_end); begin += 1u << video_page_shift)
+			g_video_backing_revisions[(begin - video_base) >> video_page_shift] += 1;
+		for (u64 begin = addr; begin < end;)
+		{
+			const auto bucket = begin >> mapped_range_pin::backing_shift;
+			const u64 next = std::min(end, (bucket + 1) * backing_bucket_bytes);
+			g_backing_revisions[bucket] += 1;
+			if (shareable)
+			{
+				// Match the VM's own shared-memory classification, even
+				// before an object has a second effective address.
+				const u32 pages = static_cast<u32>((next - begin) >> 12);
+				if (map)
+					g_shareable_backing_pages[bucket] += pages;
+				else
+					g_shareable_backing_pages[bucket] -= pages;
+			}
+			begin = next;
+		}
+	}
+
 	// Memory locations
 	alignas(64) std::vector<std::shared_ptr<block_t>> g_locations;
 
@@ -141,7 +187,7 @@ namespace vm
 		}
 	}
 
-	atomic_t<u64, 128>* alloc_range_lock()
+	static atomic_t<u64, 128>* try_alloc_range_lock() noexcept
 	{
 		const auto [bits, ok] = get_range_lock_bits(false).fetch_op([](u64& bits)
 		{
@@ -155,12 +201,14 @@ namespace vm
 			return false;
 		});
 
-		if (!ok) [[unlikely]]
-		{
-			fmt::throw_exception("Out of range lock bits");
-		}
+		return ok ? &g_range_lock_set[std::countr_one(bits)] : nullptr;
+	}
 
-		return &g_range_lock_set[std::countr_one(bits)];
+	atomic_t<u64, 128>* alloc_range_lock()
+	{
+		if (auto* lock = try_alloc_range_lock()) [[likely]]
+			return lock;
+		fmt::throw_exception("Out of range lock bits");
 	}
 
 	template <typename F>
@@ -748,6 +796,7 @@ namespace vm
 
 		// Lock range being mapped
 		auto range_lock = _lock_main_range_lock(range_allocation, addr, size);
+		update_backing_mapping(addr, size, shm && shm->flags() != 0, true);
 
 		if (shm && shm->flags() != 0 && shm->info++)
 		{
@@ -1011,6 +1060,7 @@ namespace vm
 
 		// Protect range locks from actual memory protection changes
 		auto range_lock = _lock_main_range_lock(range_allocation, addr, size);
+		update_backing_mapping(addr, size, shm && shm->flags() != 0, false);
 
 		if (shm && shm->flags() != 0 && g_shmem[addr >> 16])
 		{
@@ -2231,6 +2281,87 @@ namespace vm
 		return _map(addr, area_size, flags);
 	}
 
+	mapped_range_pin::mapped_range_pin(u32 begin, u32 size, bool write) noexcept
+	{
+		// The reader slot stores its length below the range flags.
+		if (!size || size >= (1u << (range_pos - 32)) ||
+			u64(begin) + size > (1ull << 32))
+			return;
+
+		const auto& map_writer = *std::prev(std::end(g_range_lock_set));
+		if (get_range_lock_bits(true) || map_writer)
+			return;
+		auto* slot = try_alloc_range_lock();
+		if (!slot)
+			return;
+
+		// Publish before observing writers: the VM page map/unmap/protect
+		// path publishes its writer range before scanning for readers.
+		// An already published writer makes us decline; a later writer
+		// must see this slot and wait before changing any covered page.
+		slot->store(begin | (u64{size} << 32));
+		const auto flags = static_cast<u8>(page_readable | (write ? page_writable : 0));
+		if (get_range_lock_bits(true) || map_writer || !check_addr(begin, flags, size) ||
+			map_writer || get_range_lock_bits(true))
+		{
+			free_range_lock(slot);
+			return;
+		}
+
+		m_range_lock = slot;
+		m_begin = begin;
+		m_size = size;
+		m_write = write;
+	}
+
+	mapped_range_pin::~mapped_range_pin()
+	{
+		if (m_range_lock)
+			free_range_lock(m_range_lock);
+	}
+
+	bool mapped_range_pin::read_private_backing_revisions(u32 begin, u32 size, std::span<u64> revisions) const noexcept
+	{
+		if (!covers(begin, size, false) || revisions.size() != backing_revision_count(begin, size))
+			return false;
+		const u32 first = begin >> backing_shift;
+		for (usz i = 0; i < revisions.size(); ++i)
+		{
+			if (g_shareable_backing_pages[first + i])
+				return false;
+			revisions[i] = g_backing_revisions[first + i].load();
+		}
+		return true;
+	}
+
+	bool mapped_range_pin::read_private_video_backing_revisions(u32 begin, u32 size,
+		std::span<u64> revisions) const noexcept
+	{
+		const auto count = video_backing_revision_count(begin, size);
+		if (!count || count != revisions.size() || !covers(begin, size, false))
+			return false;
+		const u32 first_bucket = begin >> backing_shift;
+		const u32 buckets = backing_revision_count(begin, size);
+		for (u32 i = 0; i < buckets; ++i)
+			if (g_shareable_backing_pages[first_bucket + i])
+				return false;
+		const u32 first_page = (begin - video_backing_base) >> video_backing_shift;
+		for (u32 i = 0; i < count; ++i)
+			revisions[i] = g_video_backing_revisions[first_page + i].load();
+		return true;
+	}
+
+	bool mapped_range_pin::prepare_host_write(u32 begin, u32 size) const
+	{
+		if (!covers(begin, size, true))
+			return false;
+#if defined(_WIN32) && defined(RPCS3_UWP)
+		return utils::memory_prepare_sudo_write(g_sudo_addr + begin, size);
+#else
+		return true;
+#endif
+	}
+
 	static bool try_access_internal(u32 addr, void* ptr, u32 size, bool is_write)
 	{
 		if (vm::check_addr(addr, is_write ? page_writable : page_readable, size))
@@ -2361,6 +2492,8 @@ namespace vm
 			g_reservations, g_reservations + sizeof(g_reservations) - 1);
 
 			std::memset(&g_pages, 0, sizeof(g_pages));
+			for (auto& shareable : g_shareable_backing_pages)
+				shareable.release(0);
 
 			g_locations =
 			{

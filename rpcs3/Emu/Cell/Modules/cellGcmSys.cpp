@@ -320,7 +320,11 @@ error_code cellGcmBindTile(u8 index)
 		return CELL_GCM_ERROR_INVALID_VALUE;
 	}
 
-	rsx::get_current_renderer()->tiles[index].bound = true;
+	const auto render = rsx::get_current_renderer();
+	const auto changes = render->set_tile_bound(index, true);
+	if (changes.blocked)
+		return CELL_GCM_ERROR_FAILURE;
+	render->publish_tile_mapping_changes(index, changes);
 
 	return CELL_OK;
 }
@@ -704,16 +708,12 @@ error_code cellGcmSetTileInfo(u8 index, u8 location, u32 offset, u32 size, u32 p
 
 	const auto render = rsx::get_current_renderer();
 
-	auto& tile = render->tiles[index];
-	tile.location = location;
-	tile.offset = offset;
-	tile.size = size;
-	tile.pitch = pitch;
-	tile.comp = comp;
-	tile.base = base;
-	tile.bank = bank;
-
+	const GcmTileInfo tile{location, offset, size, pitch, comp, base, bank};
+	const auto changes = render->replace_tile(index, tile, true);
+	if (changes.blocked)
+		return CELL_GCM_ERROR_FAILURE;
 	vm::_ptr<CellGcmTileInfo>(gcm_cfg.tiles_addr)[index] = tile.pack();
+	render->publish_tile_mapping_changes(index, changes);
 	return CELL_OK;
 }
 
@@ -824,7 +824,11 @@ error_code cellGcmUnbindTile(u8 index)
 		return CELL_GCM_ERROR_INVALID_VALUE;
 	}
 
-	rsx::get_current_renderer()->tiles[index].bound = false;
+	const auto render = rsx::get_current_renderer();
+	const auto changes = render->set_tile_bound(index, false);
+	if (changes.blocked)
+		return CELL_GCM_ERROR_FAILURE;
+	render->publish_tile_mapping_changes(index, changes);
 
 	return CELL_OK;
 }
@@ -1403,17 +1407,12 @@ error_code cellGcmSetTile(u8 index, u8 location, u32 offset, u32 size, u32 pitch
 
 	const auto render = rsx::get_current_renderer();
 
-	auto& tile = render->tiles[index];
-	tile.location = location;
-	tile.offset = offset;
-	tile.size = size;
-	tile.pitch = pitch;
-	tile.comp = comp;
-	tile.base = base;
-	tile.bank = bank;
-	tile.bound = (pitch > 0);
-
+	const GcmTileInfo tile{location, offset, size, pitch, comp, base, bank, pitch > 0};
+	const auto changes = render->replace_tile(index, tile);
+	if (changes.blocked)
+		return CELL_GCM_ERROR_FAILURE;
 	vm::_ptr<CellGcmTileInfo>(gcm_cfg.tiles_addr)[index] = tile.pack();
+	render->publish_tile_mapping_changes(index, changes);
 	return CELL_OK;
 }
 

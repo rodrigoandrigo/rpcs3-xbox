@@ -710,16 +710,8 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 
 	rsx::eng_lock fifo_lock(render);
 
-	for (u32 i = 0; i < size; i++)
-	{
-		auto& table = render->iomap_table;
-
-		// TODO: Investigate relaxed memory ordering
-		const u32 prev_ea = table.ea[io + i];
-		table.ea[io + i].release(static_cast<u32>(ea + i) << 20);
-		if (prev_ea + 1) table.io[prev_ea >> 20].release(-1); // Clear previous mapping if exists
-		table.io[ea + i].release(static_cast<u32>(io + i) << 20);
-	}
+	if (!render->map_io_pages(static_cast<u32>(io), static_cast<u32>(ea), static_cast<u32>(size)))
+		return CELL_EBUSY;
 
 	return CELL_OK;
 }
@@ -759,14 +751,8 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
 
 	vm::writer_lock rlock;
 
-	for (const u64 end = (io >>= 20) + (size >>= 20); io < end;)
-	{
-		auto& table = render->iomap_table;
-
-		const u32 ea_entry = table.ea[io];
-		table.ea[io++].release(-1);
-		if (ea_entry + 1) table.io[ea_entry >> 20].release(-1);
-	}
+	if (!render->unmap_io_pages(static_cast<u32>(io >> 20), static_cast<u32>(size >> 20)))
+		return CELL_EBUSY;
 
 	return CELL_OK;
 }
@@ -1005,14 +991,12 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		//a5 high bits = ret.pitch = (pitch / 0x100) << 8;
 		//a5 low bits = ret.format = base | ((base + ((size - 1) / 0x10000)) << 13) | (comp << 26) | (1 << 30);
 
-		ensure(a3 < std::size(render->tiles));
+		ensure(a3 < rsx::limits::tiles_count);
 
 		if (!render->is_fifo_idle(ctx))
 		{
 			sys_rsx.warning("sys_rsx_context_attribute(): RSX is not idle while setting tile");
 		}
-
-		auto& tile = render->tiles[a3];
 
 		const u32 location = ((a4 >> 32) & 0x3) - 1;
 		const u32 offset = ((((a4 >> 32) & 0x7FFFFFFF) >> 16) * 0x10000);
@@ -1020,7 +1004,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		const u32 pitch = (((a5 >> 32) & 0xFFFFFFFF) >> 8) * 0x100;
 		const u32 comp = ((a5 & 0xFFFFFFFF) >> 26) & 0xF;
 		const u32 base = (a5 & 0xFFFFFFFF) & 0x7FF;
-		//const u32 bank = (((a4 >> 32) & 0xFFFFFFFF) >> 4) & 0xF;
+		const u32 bank = (a4 >> 36) & 0xF;
 		const bool bound = ((a4 >> 32) & 0x3) != 0;
 
 		const auto range = utils::address_range32::start_length(offset, size);
@@ -1050,32 +1034,27 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			ensure(a5 & (1 << 30));
 		}
 
-		// When tile is going to be unbound, we can use it as a hint that the address will no longer be used as a surface and can be removed/invalidated
-		// Todo: There may be more checks such as format/size/width can could be done
-		if (tile.bound && !bound)
-			render->notify_tile_unbound(static_cast<u32>(a3));
-
-		if (location == CELL_GCM_LOCATION_MAIN && bound)
+		rsx::tile_mapping_changes changes;
 		{
-			vm::writer_lock rlock;
-
-			for (u32 io = (offset >> 20), end = (range.end >> 20); io <= end; io++)
+			// Keep main-memory IO validation and publication in the same
+			// VM interval. Never enter a backend while holding either lock.
+			std::optional<vm::writer_lock> rlock;
+			if (location == CELL_GCM_LOCATION_MAIN && bound)
 			{
-				if (render->iomap_table.ea[io] == umax)
+				rlock.emplace();
+				for (u32 io = (offset >> 20), end = (range.end >> 20); io <= end; io++)
 				{
-					return { CELL_EINVAL, "iomap_table ea is umax" };
+					if (render->iomap_table.ea[io] == umax)
+					{
+						return { CELL_EINVAL, "iomap_table ea is umax" };
+					}
 				}
 			}
+			changes = render->replace_tile(static_cast<u32>(a3), {location, offset, size, pitch, comp, base, bank, bound});
 		}
-
-		tile.location = location;
-		tile.offset = offset;
-		tile.size = size;
-		tile.pitch = pitch;
-		tile.comp = comp;
-		tile.base = base;
-		tile.bank = base;
-		tile.bound = bound;
+		if (changes.blocked)
+			return CELL_EBUSY;
+		render->publish_tile_mapping_changes(static_cast<u32>(a3), changes);
 		break;
 	}
 	case 0x301: // Depth-buffer (Z-cull)
