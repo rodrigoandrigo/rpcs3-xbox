@@ -2320,6 +2320,18 @@ namespace vm
 			free_range_lock(m_range_lock);
 	}
 
+	bool mapped_range_pin::has_private_backing(u32 begin, u32 size) const noexcept
+	{
+		const u32 count = backing_revision_count(begin, size);
+		if (!count || !covers(begin, size, false))
+			return false;
+		const u32 first = begin >> backing_shift;
+		for (u32 i = 0; i < count; ++i)
+			if (g_shareable_backing_pages[first + i])
+				return false;
+		return true;
+	}
+
 	bool mapped_range_pin::read_private_backing_revisions(u32 begin, u32 size, std::span<u64> revisions) const noexcept
 	{
 		if (!covers(begin, size, false) || revisions.size() != backing_revision_count(begin, size))
@@ -2338,13 +2350,8 @@ namespace vm
 		std::span<u64> revisions) const noexcept
 	{
 		const auto count = video_backing_revision_count(begin, size);
-		if (!count || count != revisions.size() || !covers(begin, size, false))
+		if (!count || count != revisions.size() || !has_private_backing(begin, size))
 			return false;
-		const u32 first_bucket = begin >> backing_shift;
-		const u32 buckets = backing_revision_count(begin, size);
-		for (u32 i = 0; i < buckets; ++i)
-			if (g_shareable_backing_pages[first_bucket + i])
-				return false;
 		const u32 first_page = (begin - video_backing_base) >> video_backing_shift;
 		for (u32 i = 0; i < count; ++i)
 			revisions[i] = g_video_backing_revisions[first_page + i].load();

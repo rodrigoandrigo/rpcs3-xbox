@@ -115,6 +115,7 @@ namespace vm
 				: 0;
 		}
 		// Refuse buckets containing VM allocations eligible for shared aliases.
+		bool has_private_backing(u32 begin, u32 size) const noexcept;
 		bool read_private_backing_revisions(u32 begin, u32 size, std::span<u64> revisions) const noexcept;
 		// Finer identity for VM video only, indexed by actual 4 KiB pages.
 		static constexpr u32 video_backing_shift = 12;
