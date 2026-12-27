@@ -152,3 +152,17 @@ target_compile_definitions(d3d12_blit_query_test PRIVATE NOMINMAX WIN32_LEAN_AND
 target_include_directories(d3d12_blit_query_test PRIVATE ${RPCS3_ROOT}/rpcs3)
 target_link_libraries(d3d12_blit_query_test PRIVATE d3d12 d3dcompiler dxgi windowsapp)
 add_test(NAME d3d12_blit_query COMMAND d3d12_blit_query_test)
+
+add_executable(d3d12_transfer_compute_test transfer_compute_test.cpp ${RPCS3_ROOT}/rpcs3/Emu/RSX/D3D12/D3D12UwpPresentation.cpp)
+target_compile_features(d3d12_transfer_compute_test PRIVATE cxx_std_20)
+target_compile_definitions(d3d12_transfer_compute_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(d3d12_transfer_compute_test PRIVATE ${RPCS3_ROOT}/rpcs3)
+target_link_libraries(d3d12_transfer_compute_test PRIVATE d3d12 d3dcompiler dxgi windowsapp)
+add_test(NAME d3d12_transfer_compute COMMAND d3d12_transfer_compute_test)
+
+add_executable(d3d12_guest_upload_test guest_upload_test.cpp ${RPCS3_ROOT}/rpcs3/Emu/RSX/D3D12/D3D12UwpPresentation.cpp)
+target_compile_features(d3d12_guest_upload_test PRIVATE cxx_std_20)
+target_compile_definitions(d3d12_guest_upload_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(d3d12_guest_upload_test PRIVATE ${RPCS3_ROOT}/rpcs3)
+target_link_libraries(d3d12_guest_upload_test PRIVATE d3d12 d3dcompiler dxgi windowsapp)
+add_test(NAME d3d12_guest_upload COMMAND d3d12_guest_upload_test)

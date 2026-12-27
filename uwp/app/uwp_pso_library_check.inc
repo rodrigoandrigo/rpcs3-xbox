@@ -65,7 +65,7 @@ DWORD diagnostic_pipeline_library_check()
             CHECK_HRESULT(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&completed)));
             HANDLE done=CreateEventEx(nullptr,nullptr,0,EVENT_ALL_ACCESS);ensure(done);
             CHECK_HRESULT(queue->Signal(completed.Get(),1));CHECK_HRESULT(completed->SetEventOnCompletion(1,done));
-            ensure(WaitForSingleObjectEx(done,30000,FALSE)==WAIT_OBJECT_0);CloseHandle(done);storage.reset();
+            ensure(WaitForSingleObjectEx(done,30000,FALSE)==WAIT_OBJECT_0);CloseHandle(done);storage.confirm_queue_completion();storage.reset();
             ensure(storage.retired_command_lists.empty());
             storage.close("regression_final");storage.release();
             sys_log.success("COMMAND_LIST_OWNERSHIP_PASS: 32 distinct queued lists; fenced retirement and allocator reset");
@@ -214,11 +214,20 @@ float4 ps():SV_Target0 {return float4(.25,.5,.75,1);}
         fs::write_file(g_local_dir+"pso_library_check.result",fs::rewrite,std::string("PASS\n"));
         return 0;
     }
+    catch (const std::exception& error)
+    {
+        d3d12::pso::shutdown();
+        fs::write_file(g_local_dir+"pso_library_check.result",fs::rewrite,std::string("FAIL\n"));
+        fs::write_file(g_local_dir+"pso_library_check.error",fs::rewrite,std::string(error.what()));
+        sys_log.error("Native diagnostic failed: %s",error.what());
+        return 1; // Standalone script diagnostic: preserve failure without a modal crash dialog.
+    }
     catch (...)
     {
         d3d12::pso::shutdown();
         fs::write_file(g_local_dir+"pso_library_check.result",fs::rewrite,std::string("FAIL\n"));
-        throw;
+        fs::write_file(g_local_dir+"pso_library_check.error",fs::rewrite,std::string("Unknown native diagnostic exception"));
+        return 1;
     }
 #else
     return 40;

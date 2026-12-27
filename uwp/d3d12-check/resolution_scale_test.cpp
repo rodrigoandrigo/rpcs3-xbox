@@ -4,6 +4,7 @@
 #include "Emu/RSX/D3D12/d3dx12.h"
 #include <d3d12sdklayers.h>
 #include <cstdio>
+#include "Emu/RSX/D3D12/D3D12DepthPacking.h"
 using Microsoft::WRL::ComPtr;
 int main()
 {
@@ -62,6 +63,58 @@ int main()
     };
     if(samples>1){auto pass=d3d12::expand_samples(device.Get(),commands.Get(),image.Get(),state,true,1);read_stencil(pass->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,0);}
     else read_stencil(image.Get(),state,1);
+   }
+   // Exercise the production texture -> GPU transform -> readback path.
+   d3d12::readback_check(allocator->Reset());d3d12::readback_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+   const d3d12::transfer_transform transform{4*sx,3*sy,samples,depth?d3d12::transfer_codec::float24:d3d12::transfer_codec::swap32};
+   d3d12::readback_plane converted;
+   if(samples>1){auto pass=d3d12::expand_samples(device.Get(),commands.Get(),image.Get(),state,depth);converted=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),pass->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,0,{},nullptr,nullptr,&transform);}
+   else converted=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),image.Get(),state,0,{},nullptr,nullptr,&transform);
+   auto expected=pixels;
+   if(depth)d3d12::pack_raw24_samples(pixels.data(),expected.data(),pixels.size()/4,true);
+   else for(size_t i=0;i<expected.size();i+=4)std::reverse(expected.begin()+i,expected.begin()+i+4);
+   if(converted.bytes!=expected)throw std::runtime_error("Production GPU readback transform differs");
+   if(depth){
+    d3d12::readback_check(allocator->Reset());d3d12::readback_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+    const d3d12::transfer_transform st{4*sx,3*sy,samples,samples>1?d3d12::transfer_codec::copy:d3d12::transfer_codec::stencil8};
+    d3d12::readback_plane converted_stencil;
+    if(samples>1){auto pass=d3d12::expand_samples(device.Get(),commands.Get(),image.Get(),state,true,1);converted_stencil=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),pass->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,0,{},nullptr,nullptr,&st);}
+    else converted_stencil=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),image.Get(),state,1,{},nullptr,nullptr,&st);
+    if(converted_stencil.bytes!=stencil)throw std::runtime_error("Production GPU stencil extraction differs");
+   }
+   if(!depth&&samples==1){
+    d3d12::readback_check(allocator->Reset());d3d12::readback_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+    const D3D12_BOX box{1,1,0,7,5,1};const d3d12::transfer_transform crop{3,2,1,d3d12::transfer_codec::swap32};
+    unsigned submissions=0;
+    auto read=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),image.Get(),state,0,[&](auto* cmd){ID3D12CommandList* list=cmd;queue->ExecuteCommandLists(1,&list);++submissions;},nullptr,&box,&crop);
+    std::vector<std::byte> region(6*4*4);
+    for(UINT y=0;y<4;++y)memcpy(region.data()+y*24,large.data()+((y+1)*8+1)*4,24);
+    auto expected_crop=d3d12::resize_guest_grid(region,6,4,3,2,4);
+    for(size_t i=0;i<expected_crop.size();i+=4)std::reverse(expected_crop.begin()+i,expected_crop.begin()+i+4);
+    if(submissions!=1||read.bytes!=expected_crop)throw std::runtime_error("GPU crop/submit callback differs");
+   }
+   ++cases;
+  }
+  // Native D24 uses a different plane layout from D32S8; verify both depth and stencil.
+  {
+   const auto desc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R24G8_TYPELESS,13,7,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+   const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);ComPtr<ID3D12Resource> image;
+   d3d12::readback_check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_DEPTH_WRITE,nullptr,IID_PPV_ARGS(&image)));
+   D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;hd.NumDescriptors=1;ComPtr<ID3D12DescriptorHeap> views;
+   d3d12::readback_check(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&views)));
+   D3D12_DEPTH_STENCIL_VIEW_DESC view{};view.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;view.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;
+   const auto handle=views->GetCPUDescriptorHandleForHeapStart();device->CreateDepthStencilView(image.Get(),&view,handle);
+   for(UINT plane=0;plane<2;++plane){
+    d3d12::readback_check(allocator->Reset());d3d12::readback_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+    if(plane==0)commands->ClearDepthStencilView(handle,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,0.25f,93,0,nullptr);
+    const auto native=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),image.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,plane);
+    const size_t stride=native.row_bytes/native.width;std::vector<std::byte> expected;
+    if(plane){std::vector<std::byte> values(13*7);d3d12::unpack_stencil_samples(native.bytes.data(),values.data(),values.size(),stride);expected=d3d12::resize_guest_grid(values,13,7,7,5,1);}
+    else{auto resized=d3d12::resize_guest_grid(native.bytes,13,7,7,5,UINT(stride));expected.resize(7*5*4);d3d12::pack_raw24_samples(resized.data(),expected.data(),7*5,false);}
+    d3d12::readback_check(allocator->Reset());d3d12::readback_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+    const d3d12::transfer_transform transform{7,5,1,plane?d3d12::transfer_codec::stencil4:d3d12::transfer_codec::raw24};
+    const auto converted=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),image.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,plane,{},nullptr,nullptr,&transform);
+    if(converted.bytes!=expected)throw std::runtime_error("Native D24/stencil GPU transform differs");
    }
    ++cases;
   }

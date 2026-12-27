@@ -291,7 +291,7 @@ def main():
                   warm_cache_from=str(a.warm_cache_run.resolve()) if a.warm_cache_run else None,
                   cold_spu_cache=a.cold_spu_cache,
                   asset_cache=dict(path=str(a.asset_cache.resolve()), assets=asset_status),
-                  scope='Standalone Windows core with offscreen readback; not installed UWP or Xbox')
+                  scope=('Standalone Windows core with GPU-to-GPU presentation; diagnostic captures use readback' if a.gpu_presentation else 'Standalone Windows core with offscreen readback') + '; not installed UWP or Xbox')
     (root / 'summary.json').write_text(json.dumps(report, indent=2))
     print('GAMEPLAY_OUTPUT=' + str(root), flush=True)
     probe = run([sys.executable, Path(__file__).with_name('probe_isolation.py')], root, root / 'isolation.log', 15)

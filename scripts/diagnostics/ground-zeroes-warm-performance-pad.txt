@@ -1,0 +1,8 @@
+# Warm Continue checkpoint; virtual controller only. Inspect captures before
+# classifying a measurement interval. No inputs after mission loading.
+85 start 800
+110 cross 500
+135 cross 500
+# Confirm the offline notice, Continue and the explicit Start Mission prompt.
+# Loading time depends on cache state; all inputs stop before measurement.
+repeat 150 300 10 cross 500

@@ -1,0 +1,9 @@
+# Same isolated profile/MLAA compatibility patch as the previous measurement.
+# Times are relative to emulation running, not process startup.
+40 start 300
+60 cross 350
+75 cross 350
+90 cross 350
+105 cross 350
+120 cross 350
+190 cross 800

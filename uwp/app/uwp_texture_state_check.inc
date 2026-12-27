@@ -94,16 +94,16 @@
                 const auto heap=CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);ComPtr<ID3D12Resource> input,output,upload;
                 CHECK_HRESULT(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&input_desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&input)));
                 CHECK_HRESULT(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&output_desc,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&output)));
-                const auto plan=d3d12::plan_texture_upload(device.Get(),input_desc,1);const auto buffer=CD3DX12_RESOURCE_DESC::Buffer(plan.bytes);const auto host=CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-                CHECK_HRESULT(device->CreateCommittedResource(&host,D3D12_HEAP_FLAG_NONE,&buffer,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&upload)));
-                void* bytes=nullptr;CHECK_HRESULT(upload->Map(0,nullptr,&bytes));std::memset(bytes,0,plan.bytes);
+                const auto plan=d3d12::plan_texture_upload(device.Get(),input_desc,1);
                 rsx::subresource_layout layout{};layout.data={guest.data(),guest.size()};layout.width_in_texel=w;layout.height_in_texel=h;layout.width_in_block=blocks;layout.height_in_block=h;layout.depth=1;layout.pitch_in_block=blocks;
-                rsx::texture_uploader_capabilities caps{};caps.supports_dxt=true;caps.alignment=256;
-                const auto conversion=d3d12::upload_texture(std::span<std::byte>(static_cast<std::byte*>(bytes),plan.bytes),layout,format,false,caps);ensure(!conversion.require_upload&&!conversion.require_swap&&!conversion.require_deswizzle);upload->Unmap(0,nullptr);
+                const auto source=d3d12::describe_texture_source(layout,format,false);
+                UINT rows=0;UINT64 active=0,total=0;D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+                device->GetCopyableFootprints(&input_desc,0,1,0,&footprint,&rows,&active,&total);
+                auto converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,w,h,UINT(active/w),footprint.Footprint.RowPitch);
                 ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> commands;
                 CHECK_HRESULT(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)));
                 CHECK_HRESULT(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&commands)));
-                const auto to=CD3DX12_TEXTURE_COPY_LOCATION(input.Get(),0);const auto from=CD3DX12_TEXTURE_COPY_LOCATION(upload.Get(),plan.footprints[0]);commands->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                const auto to=CD3DX12_TEXTURE_COPY_LOCATION(input.Get(),0);const auto from=CD3DX12_TEXTURE_COPY_LOCATION(converted->output.Get(),plan.footprints[0]);d3d12::record_gpu_transfer(commands.Get(),*converted);commands->CopyTextureRegion(&to,0,0,0,&from,nullptr);
                 D3D12_RESOURCE_BARRIER barrier=CD3DX12_RESOURCE_BARRIER::Transition(input.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 d3d12::barriers::record(commands.Get(),1,&barrier);d3d12::barriers::record(commands.Get(),1,&barrier); // duplicate, safely elided
                 barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;d3d12::barriers::record(commands.Get(),1,&barrier); // stale before, corrected within list
@@ -147,7 +147,7 @@
                 ensure(WaitForSingleObjectEx(event,30000,FALSE)==WAIT_OBJECT_0);CloseHandle(event);
                 fs::write_file(g_local_dir+"resource-planes-regression.json",fs::rewrite,d3d12::barriers::json(commands.Get()));
             }
-            sys_log.success("PORTABLE_TEXTURE_FORMATS_PASS: %u real shared-uploader/GPU-load/readback cases; RG8, signed HILO, decoded pairs and RGB5A1",cases);
+            sys_log.success("PORTABLE_TEXTURE_FORMATS_PASS: %u real GPU-codec/GPU-load/readback cases; RG8, signed HILO, decoded pairs and RGB5A1",cases);
             sys_log.success("RESOURCE_TRANSITIONS_PASS: duplicate and stale before states corrected within recording list; host footprints cover mips, cube and 3D depth");
 #include "uwp_barrier_validation_check.inc"
             ComPtr<ID3D12InfoQueue> messages;if(SUCCEEDED(device.As(&messages)))

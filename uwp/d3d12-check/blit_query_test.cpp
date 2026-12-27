@@ -3,13 +3,15 @@
 #include "Emu/RSX/D3D12/D3D12CommandSegments.h"
 #include "Emu/RSX/D3D12/D3D12SurfaceRestore.h"
 #include "Emu/RSX/D3D12/D3D12UwpPresentation.h"
+#include "Emu/RSX/D3D12/D3D12ClearLoad.h"
+#include "Emu/RSX/D3D12/D3D12MaskedClear.h"
 #include "Emu/RSX/D3D12/d3dx12.h"
 #include <d3d12sdklayers.h>
 #include <cstdio>
 using Microsoft::WRL::ComPtr;
 using namespace d3d12;
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
-int main()
+int main(int argc,char** argv)
 {
  try
  {
@@ -18,7 +20,44 @@ int main()
     struct recorder {ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> commands;};
     const auto make_commands=[&]{recorder r;readback_check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&r.allocator)));readback_check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,r.allocator.Get(),nullptr,IID_PPV_ARGS(&r.commands)));return r;};
     const auto texture=[&](DXGI_FORMAT format,UINT w,UINT h){ComPtr<ID3D12Resource> r;auto d=CD3DX12_RESOURCE_DESC::Tex2D(format,w,h,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);readback_check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&r)));return r;};
-    query_pool queries;queries.init(device.Get());blit_pipelines cache;unsigned checked=0;
+    const bool batch_resolves=!(argc>1 && std::strcmp(argv[1],"--immediate-query-resolve")==0);
+    query_pool queries;queries.init(device.Get(),batch_resolves);blit_pipelines cache;unsigned checked=0;
+    // Compare load-then-clear with load elision on real GPU images. Partial
+    // masks and scissor rectangles must retain the untouched blue contents.
+    unsigned clear_checked=0;
+    for(auto format:{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM})
+    for(unsigned mode=0;mode<3;++mode)
+    {
+        auto reference=texture(format,16,16),optimized=texture(format,16,16);auto draw=make_commands();
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,2,D3D12_DESCRIPTOR_HEAP_FLAG_NONE};ComPtr<ID3D12DescriptorHeap> views;
+        readback_check(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&views)));
+        auto first=views->GetCPUDescriptorHandleForHeapStart(),second=first;second.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        device->CreateRenderTargetView(reference.Get(),nullptr,first);device->CreateRenderTargetView(optimized.Get(),nullptr,second);
+        const float old_color[]{0,0,1,1};const std::array<float,4> new_color{1,0.5f,0.25f,1};
+        const D3D12_RECT rect=mode==1?D3D12_RECT{3,2,12,14}:D3D12_RECT{0,0,16,16};
+        const bool skip=clear_replaces_guest_load(optimized->GetDesc(),16,16,rect,mode!=2,false,0);
+        require(skip==(mode==0),"Clear elision lost untouched color channels or pixels");
+        draw.commands->ClearRenderTargetView(first,old_color,0,nullptr);
+        if(!skip)draw.commands->ClearRenderTargetView(second,old_color,0,nullptr);
+        masked_clear_cache masked;
+        for(const auto handle:{first,second})
+            if(mode==2)record_masked_clear(masked,device.Get(),draw.commands.Get(),handle,format,1,16,16,rect,5,new_color);
+            else draw.commands->ClearRenderTargetView(handle,new_color.data(),1,&rect);
+        const auto expected=download_plane(device.Get(),queue.Get(),draw.commands.Get(),reference.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0);
+        auto read=make_commands();const auto actual=download_plane(device.Get(),queue.Get(),read.commands.Get(),optimized.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0);
+        require(actual.bytes==expected.bytes,"Full/partial/masked clear differs after load elision");clear_checked+=static_cast<unsigned>(actual.bytes.size());
+    }
+    for(const auto format:{DXGI_FORMAT_R16_TYPELESS,DXGI_FORMAT_R24G8_TYPELESS,DXGI_FORMAT_R32G8X24_TYPELESS})
+    for(UINT samples:{1u,2u,4u})
+    {
+        const auto d=CD3DX12_RESOURCE_DESC::Tex2D(format,16,16,1,1,samples,0,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        require(clear_replaces_guest_load(d,16,16,{0,0,16,16},false,true,255),"Full Z/S clear could not replace a load");
+        require(!clear_replaces_guest_load(d,16,16,{0,0,15,16},false,true,255),"Clipped depth clear discarded guest pixels");
+        if(format!=DXGI_FORMAT_R16_TYPELESS)
+            require(!clear_replaces_guest_load(d,16,16,{0,0,16,16},false,true,15) &&
+                    !clear_replaces_guest_load(d,16,16,{0,0,16,16},false,false,255),"Partial depth/stencil clear discarded the other aspect");
+    }
+    std::printf("CLEAR_LOAD_GPU_PASS: %u color bytes match load-then-clear, RGBA/BGRA full/scissor/masked; Z16/Z24/Z24F aspect and 1x/2x/4x sample coverage\n",clear_checked);
     for(auto format:{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM})
     {
         auto source=texture(format,16,16),destination=texture(format,32,32),copy=texture(format,32,32);
@@ -99,10 +138,59 @@ int main()
     z->ClearDepthStencilView(dsh,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);auto behind=queries.begin(z);z->DrawInstanced(3,1,0,0);queries.end(z,behind);
     readback_check(z->Close());ID3D12CommandList* zl[]{z};queue->ExecuteCommandLists(1,zl);queries.submitted(queue.Get(),zl,1);queries.wait(behind);
     require(queries.read(front)==1024 && queries.read(behind)==0,"Hardware depth occlusion is incorrect");
+    // Submit two independent recordings in reverse order. Completion of B
+    // cannot make A readable, even while an older nonzero result stays held.
+    const auto sparse_submissions=queries.stats().auxiliary_submissions;
+    auto later_a=make_commands(),later_b=make_commands();
+    auto qa=queries.begin(later_a.commands.Get());queries.end(later_a.commands.Get(),qa);
+    auto qb=queries.begin(later_b.commands.Get());queries.end(later_b.commands.Get(),qb);
+    bool rejected=false;try{(void)queries.read(qa);}catch(const std::logic_error&){rejected=true;}
+    require(rejected,"An unsubmitted query became readable");
+    readback_check(later_b.commands->Close());ID3D12CommandList* lb[]{later_b.commands.Get()};
+    queue->ExecuteCommandLists(1,lb);queries.submitted(queue.Get(),lb,1);queries.wait(qb);
+    require(queries.read(qb)==0 && !queries.ready(qa),"Query submission frontier mixed independent lists");
+    readback_check(later_a.commands->Close());ID3D12CommandList* la[]{later_a.commands.Get()};
+    queue->ExecuteCommandLists(1,la);queries.submitted(queue.Get(),la,1);queries.wait(qa);
+    require(queries.read(qa)==0 && queries.read(front)==1024,"A retained query page was recycled prematurely");
+    require(queries.stats().auxiliary_submissions==sparse_submissions,"Sparse reports introduced auxiliary queue submissions");
+    const auto query_stats=queries.stats();
+    require(query_stats.result_maps==query_stats.pages && query_stats.result_maps<32,"Query results remapped per report");
+    require(query_stats.retirement_visits<20000,"Query retirement exceeded the page allocation work budget");
+    require(!batch_resolves || query_stats.resolve_calls<128,"Dense query resolves were not grouped at submission boundaries");
+    std::printf("QUERY_LIFETIME_PASS: maps=%llu pages=%zu retirement_visits=%llu submission_visits=%llu resolves=%llu auxiliary_submissions=%llu mode=%s, reverse submissions and retained visible result, sparse reports add no submissions\n",
+        query_stats.result_maps,query_stats.pages,query_stats.retirement_visits,query_stats.submission_visits,query_stats.resolve_calls,query_stats.auxiliary_submissions,batch_resolves?"adaptive":"immediate");
+    for(unsigned iteration=0;iteration<3;++iteration)
+    {
+        auto a=texture(DXGI_FORMAT_R8G8B8A8_UNORM,37,19),b=texture(DXGI_FORMAT_B8G8R8A8_UNORM,17,11);
+        auto batch=make_commands();
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};heap.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;heap.NumDescriptors=2;
+        ComPtr<ID3D12DescriptorHeap> rtvs;readback_check(device->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&rtvs)));
+        auto first=rtvs->GetCPUDescriptorHandleForHeapStart();auto second=first;
+        second.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        device->CreateRenderTargetView(a.Get(),nullptr,first);device->CreateRenderTargetView(b.Get(),nullptr,second);
+        const float ca[]{1,0,0,1},cb[]{0,1,0,1};
+        batch.commands->ClearRenderTargetView(first,ca,0,nullptr);batch.commands->ClearRenderTargetView(second,cb,0,nullptr);
+        const transfer_transform transform{37,19,1,transfer_codec::swap32};
+        std::array<readback_request,2> pending{
+            record_download_plane(device.Get(),batch.commands.Get(),a.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0,nullptr,nullptr,&transform),
+            record_download_plane(device.Get(),batch.commands.Get(),b.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0)};
+        bool early=false;try{collect_download_plane(pending[0]);}catch(const std::logic_error&){early=true;}
+        require(early,"Readback exposed unfinished GPU bytes");
+        const auto submissions=readback_submissions;
+        complete_download_planes(device.Get(),queue.Get(),batch.commands.Get(),pending);
+        require(readback_submissions==submissions+1,"Readback batch submitted per plane");
+        const auto actual_a=collect_download_plane(pending[0]),actual_b=collect_download_plane(pending[1]);
+        require(actual_a.bytes.size()==37*19*4 && actual_b.bytes.size()==17*11*4,"Batched readback dimensions changed");
+        for(size_t i=0;i<actual_a.bytes.size();i+=4)
+            require(actual_a.bytes[i]==std::byte{255} && actual_a.bytes[i+1]==std::byte{0} && actual_a.bytes[i+2]==std::byte{0} && actual_a.bytes[i+3]==std::byte{255},"Batched transformed plane changed");
+        for(size_t i=0;i<actual_b.bytes.size();i+=4)
+            require(actual_b.bytes[i]==std::byte{0} && actual_b.bytes[i+1]==std::byte{255} && actual_b.bytes[i+2]==std::byte{0} && actual_b.bytes[i+3]==std::byte{255},"Batched native plane changed");
+    }
+    std::puts("READBACK_BATCH_PASS: paired transformed/native planes; one submission per pair; early-read rejection; three fence generations");
     unsigned errors=0;
     for(UINT64 i=0;i<validation->GetNumStoredMessages();++i){SIZE_T size=0;validation->GetMessage(i,nullptr,&size);std::vector<char> data(size);auto* m=reinterpret_cast<D3D12_MESSAGE*>(data.data());validation->GetMessage(i,m,&size);if(m->Severity<=D3D12_MESSAGE_SEVERITY_ERROR){++errors;std::fprintf(stderr,"SDK: %s\n",m->pDescription);}}
     require(errors==0,"D3D12 debug layer rejected blit/query commands");
-    std::printf("BLIT_QUERY_GPU_PASS: %u RGB/alpha comparisons, RGBA/BGRA/RGB565, nearest/linear/clip/self-copy, 1206 queries, depth-visible=1024 depth-occluded=0, prefix/tail fences, SDK errors=%u\n",checked,errors);
+    std::printf("BLIT_QUERY_GPU_PASS: %u RGB/alpha comparisons, RGBA/BGRA/RGB565, nearest/linear/clip/self-copy, 1208 queries, depth-visible=1024 depth-occluded=0, prefix/tail fences, SDK errors=%u\n",checked,errors);
     return 0;
  }
  catch(const std::exception& e){std::fprintf(stderr,"BLIT_QUERY_GPU_FAIL: %s\n",e.what());return 1;}

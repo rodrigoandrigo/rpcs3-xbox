@@ -61,5 +61,48 @@ int main()
             require(actual[page]==expected);
         }
     }
-    std::puts("D3D12_GUEST_PAGES_PASS batching=1024 overlap=preserved idempotent=pass relocation=pass");
+    // Differential surface-query oracle across ownership/protection changes.
+    for(unsigned iteration=0;iteration<4000;++iteration)
+    {
+        const unsigned key=generator()%reference.size();auto& w=reference[key];
+        if(iteration%97==0){random_pages.clear();reference={};}
+        else if(generator()%3==0){random_pages.remove(key);w.present=false;}
+        else
+        {
+            w.address=generator()%(63*4096);w.size=1+generator()%(64*4096-w.address);
+            w.mode=P(generator()%3);w.present=true;
+            random_pages.set(key,w.address,w.size,w.mode,key%2==0);
+        }
+        const unsigned first=generator()%(64*4096),length=1+generator()%(64*4096-first);
+        std::vector<std::uint64_t> expected;
+        for(unsigned k=0;k<reference.size();++k)
+        {
+            const auto& entry=reference[k];
+            if(k%2==0 && entry.present && (entry.address&~4095u)<first+length &&
+                ((entry.address+entry.size+4095u)&~4095u)>first)expected.push_back(k);
+        }
+        require(random_pages.surface_hits(first,length)==expected);
+    }
+    require(random_pages.surface_hits(0xffffffffu,2).empty());
+    random_pages.clear();require(random_pages.surface_hits(0,0xffffffffu).empty());
+    d3d12::guest_pages spatial([](auto,auto,auto){});
+    const std::array<d3d12::guest_pages::range,2> islands{{{0x1000,4096},{0x9000,4096}}};
+    spatial.set_surface_ranges(500,islands,P::inaccessible);
+    require(spatial.surface_hits(0x2000,4096).empty());
+    require(spatial.surface_hits(0x1000,0x9000)==std::vector<std::uint64_t>{500});
+    spatial.set_surface_ranges(500,islands,P::readonly);
+    require(spatial.surface_hits(0x9000,1)==std::vector<std::uint64_t>{500});
+    spatial.set(500,0x1000,4096,P::readonly,false);
+    require(spatial.surface_hits(0x1000,0x9000).empty());
+    spatial.remove(500);require(spatial.try_claim_exclusive_surface(501,islands));
+    require(spatial.surface_hits(0x1000,0x9000)==std::vector<std::uint64_t>{501});
+    require(spatial.forget_exclusive_unmapped_range(501,0x1000,4096));
+    require(spatial.surface_hits(0x1000,1).empty());
+    require(spatial.surface_hits(0x9000,1)==std::vector<std::uint64_t>{501});
+    require(spatial.forget_exclusive_unmapped_range(501,0x9000,4096));
+    require(spatial.surface_hits(0x9000,1).empty());
+    spatial.set(502,0xfffff000u,4096,P::readonly,true);
+    require(spatial.surface_hits(0xffffffffu,1)==std::vector<std::uint64_t>{502});
+    spatial.clear();require(spatial.surface_hits(0xffffffffu,1).empty());
+    std::puts("D3D12_GUEST_PAGES_PASS batching=1024 overlap=preserved idempotent=pass relocation=pass spatial_oracle=4000");
 }
