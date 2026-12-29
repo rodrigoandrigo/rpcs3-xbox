@@ -2289,7 +2289,29 @@ namespace vm
 			return;
 
 		const auto& map_writer = *std::prev(std::end(g_range_lock_set));
-		if (get_range_lock_bits(true) || map_writer)
+		// Private LOCAL cannot gain a remote shared alias. The reserved
+		// writer range is published before VM scans readers. An unrelated
+		// global allocation can synchronously wait for RSX: do not wait on
+		// that lock. MAIN/shared memory keeps global exclusion because a
+		// new mirror may change g_shmem outside the new mapping's range.
+		const auto private_video = [&]
+		{
+			if (!video_backing_revision_count(begin, size)) return false;
+			const u32 first = begin >> backing_shift, last = (u64(begin) + size - 1) >> backing_shift;
+			for (u32 bucket = first; bucket <= last; ++bucket)
+				if (g_shareable_backing_pages[bucket].load()) return false;
+			return true;
+		};
+		const auto mapping_writer_active = [&]
+		{
+			const u64 writer = map_writer.load();
+			if (!private_video())
+				return get_range_lock_bits(true).load() == u64{umax} || writer != 0;
+			const u64 writer_size = (writer & ~range_full_mask) >> 32;
+			return writer_size && u64(static_cast<u32>(writer)) < u64(begin) + size &&
+				u64(begin) < u64(static_cast<u32>(writer)) + writer_size;
+		};
+		if (mapping_writer_active())
 			return;
 		auto* slot = try_alloc_range_lock();
 		if (!slot)
@@ -2301,8 +2323,7 @@ namespace vm
 		// must see this slot and wait before changing any covered page.
 		slot->store(begin | (u64{size} << 32));
 		const auto flags = static_cast<u8>(page_readable | (write ? page_writable : 0));
-		if (get_range_lock_bits(true) || map_writer || !check_addr(begin, flags, size) ||
-			map_writer || get_range_lock_bits(true))
+		if (mapping_writer_active() || !check_addr(begin, flags, size) || mapping_writer_active())
 		{
 			free_range_lock(slot);
 			return;
@@ -2405,6 +2426,10 @@ namespace vm
 
 	bool try_access(u32 begin, void* ptr, u32 size, bool is_write)
 	{
+        // Acquire any GPU coherence lease before VM range locks. Sudo copies
+        // bypass page faults, so native protection alone cannot synchronize them.
+        const auto copy=[&]() -> bool
+        {
 		auto* range_lock = alloc_range_lock(); // Released at the end of function
 
 		auto mem_lock = &*std::prev(std::end(vm::g_range_lock_set));
@@ -2474,6 +2499,11 @@ namespace vm
 		const bool result = try_access_internal(begin, ptr, size, is_write);
 		free_range_lock(range_lock);
 		return result;
+        };
+        if(size&&u64(begin)+size>mapped_range_pin::video_backing_base&&
+            begin<u64(mapped_range_pin::video_backing_base)+mapped_range_pin::video_backing_size)
+            if(auto* rsxthr=rsx::get_current_renderer())return rsxthr->with_cpu_memory_access(begin,size,copy);
+        return copy();
 	}
 
 	inline namespace ps3_
