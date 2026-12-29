@@ -85,6 +85,10 @@ def main():
                   result_file.exists() and result_file.read_text().strip() == 'PASS' and
                   (user / 'session.done').is_file() and
                   'NATIVE_PSO_LIBRARY_DISABLED_PASS' in log and
+                  'MEMORY_BLIT_NATIVE_PASS' in log and
+                  'ADJACENT_TILE_GPU_NATIVE_PASS' in log and
+                  'RESIDENT_TRANSFER_NATIVE_PASS' in log and
+                  'DEFERRED_BLIT_NATIVE_PASS' in log and
                   'SINGLE_PSO_CACHE_PASS' in log and
                   'STORAGE_MIGRATION_PASS' in log and
                   'HOST_FRAME_EXTENT_PASS' in log and

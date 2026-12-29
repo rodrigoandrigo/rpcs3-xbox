@@ -97,9 +97,7 @@
                 const auto plan=d3d12::plan_texture_upload(device.Get(),input_desc,1);
                 rsx::subresource_layout layout{};layout.data={guest.data(),guest.size()};layout.width_in_texel=w;layout.height_in_texel=h;layout.width_in_block=blocks;layout.height_in_block=h;layout.depth=1;layout.pitch_in_block=blocks;
                 const auto source=d3d12::describe_texture_source(layout,format,false);
-                UINT rows=0;UINT64 active=0,total=0;D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-                device->GetCopyableFootprints(&input_desc,0,1,0,&footprint,&rows,&active,&total);
-                auto converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,w,h,UINT(active/w),footprint.Footprint.RowPitch);
+                auto converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,w,h,UINT(plan.row_bytes[0]/w),plan.footprints[0].Footprint.RowPitch);
                 ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> commands;
                 CHECK_HRESULT(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)));
                 CHECK_HRESULT(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&commands)));

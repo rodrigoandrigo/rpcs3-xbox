@@ -51,6 +51,67 @@ DWORD diagnostic_pipeline_library_check()
         const bool validation_available=SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&validation)));
         if(validation_available)validation->EnableDebugLayer();
         auto [device,queue]=d3d12::create_uwp_device();
+        {const auto result=d3d12::test::run_deferred_probe(device.Get(),queue.Get());
+            ensure(result.faults>=4);sys_log.success("DEFERRED_BLIT_NATIVE_PASS: protected CPU reads/writes, leases, GPU chain, unmap survivors and backing identity checks=%u faults=%u",result.checks,result.faults);}
+
+        {
+            d3d12::memory_blit_cache cache;
+            for (u32 bpp : {2u,4u})
+            {
+                d3d12::memory_blit_config c{};
+                c.sw=5;c.sh=3;c.spitch=20;c.sbpp=4;c.dw=7;c.dh=5;c.dbpp=bpp;
+                c.cw=7;c.ch=5;c.dpitch=7*bpp+1;c.dbase=1;
+                c.flags=d3d12::blit_resample|d3d12::blit_linear|d3d12::blit_flip_x|d3d12::blit_flip_y;
+                c.source_bytes=60;c.output_bytes=1+c.dpitch*5;
+                std::vector<std::byte> source(c.source_bytes),previous(c.output_bytes,std::byte{0x95}),expected=previous;
+                for(u32 i=0;i<15;++i){source[i*4]=std::byte{255};source[i*4+1]=std::byte{255};}
+                for(u32 y=0;y<5;++y)for(u32 x=0;x<7;++x){const auto at=1+y*c.dpitch+x*bpp;
+                    if(bpp==4){expected[at]=expected[at+1]=std::byte{255};expected[at+2]=expected[at+3]=std::byte{0};}
+                    else{expected[at]=std::byte{0xf8};expected[at+1]=std::byte{0};}}
+                ensure(d3d12::gpu_memory_blit(device.Get(),queue.Get(),cache,c,source,previous)==expected);
+                // Exercise translation of the shared adjacent plan and actual GPU gather/scatter.
+                d3d12::adjacent_tile_transfer_plan batch{};batch.count=2;
+                for(usz i=0;i<2;++i){auto& part=batch.parts[i].emplace();part.tile.base_address=u32(0x100000+i*0x20000);
+                    part.tile.descriptor.size=65536;part.word=4;part.row_bytes=20;part.rows=i?2:1;part.packed_bytes=part.row_bytes*part.rows;
+                    part.physical_runs.push_back({part.tile.base_address+128,0,part.packed_bytes});}
+                const auto from=d3d12::make_adjacent_tile_dma(batch);
+                const d3d12::tile_dma_layout to{1024,c.output_bytes,{{16,0,17},{512,17,c.output_bytes-17}}};
+                std::vector<std::byte> physical_source(from.physical_bytes,std::byte{0xa7}),physical_previous(to.physical_bytes,std::byte{0x95}),physical_expected=physical_previous;
+                for(const auto& run:from.runs)std::memcpy(physical_source.data()+run.physical,source.data()+run.packed,run.length);
+                for(const auto& run:to.runs)std::memcpy(physical_expected.data()+run.physical,expected.data()+run.packed,run.length);
+                ensure(d3d12::gpu_memory_blit(device.Get(),queue.Get(),cache,c,physical_source,physical_previous,&from,&to)==physical_expected);
+                if(bpp==4)
+                {
+                    const auto uploaded=d3d12::transfer_cpu_upload_bytes.load();
+                    auto producer=d3d12::prepare_resident_tile_gather(device.Get(),physical_source,from);
+                    d3d12::guest_surface_source metadata{};metadata.width=5;metadata.height=3;metadata.stride=4;metadata.pitch=20;metadata.rescale=false;
+                    auto converted=d3d12::prepare_gpu_upload(device.Get(),metadata,d3d12::transfer_codec::swap32,5,3,4,256,nullptr,0,nullptr,false,producer->packed.Get(),from.packed_bytes);
+                    ensure(d3d12::transfer_cpu_upload_bytes.load()-uploaded==physical_source.size());
+                    ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> commands;
+                    CHECK_HRESULT(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)));
+                    CHECK_HRESULT(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&commands)));
+                    d3d12::barriers::reset(commands.Get());d3d12::record_resident_tile_gather(commands.Get(),*producer);d3d12::record_gpu_transfer(commands.Get(),*converted);
+                    D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;auto desc=converted->output->GetDesc();desc.Flags=D3D12_RESOURCE_FLAG_NONE;
+                    ComPtr<ID3D12Resource> read;CHECK_HRESULT(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&read)));
+                    commands->CopyBufferRegion(read.Get(),0,converted->output.Get(),0,converted->aligned_bytes);
+                    ComPtr<ID3D12Fence> fence;CHECK_HRESULT(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
+                    struct resident_event_owner{HANDLE value=CreateEventExW(nullptr,nullptr,0,EVENT_MODIFY_STATE|SYNCHRONIZE);~resident_event_owner(){if(value)CloseHandle(value);}} event;
+                    ensure(event.value);CHECK_HRESULT(fence->SetEventOnCompletion(1,event.value));CHECK_HRESULT(commands->Close());
+                    ID3D12CommandList* list=commands.Get();queue->ExecuteCommandLists(1,&list);CHECK_HRESULT(queue->Signal(fence.Get(),1));
+                    ensure(WaitForSingleObjectEx(event.value,60000,FALSE)==WAIT_OBJECT_0);CHECK_HRESULT(device->GetDeviceRemovedReason());
+                    void* mapped;D3D12_RANGE range{0,size_t(converted->bytes)};CHECK_HRESULT(read->Map(0,&range,&mapped));
+                    std::vector<std::byte> expected_gpu(size_t(converted->bytes));
+                    for(u32 y=0;y<3;++y)for(u32 x=0;x<5;++x){expected_gpu[y*256+x*4+2]=expected_gpu[y*256+x*4+3]=std::byte{255};}
+                    const bool equal=!std::memcmp(mapped,expected_gpu.data(),expected_gpu.size());read->Unmap(0,nullptr);ensure(equal);
+                }
+
+
+            }
+            sys_log.success("RESIDENT_TRANSFER_NATIVE_PASS: gather and codec in one graphics list, no intermediate readback/upload/wait");
+            sys_log.success("ADJACENT_TILE_GPU_NATIVE_PASS: shared plan translation, gather/scatter and untouched physical padding");
+            sys_log.success("MEMORY_BLIT_NATIVE_PASS: GPU bilinear/mirror/ARGB/RGB565/unaligned output and padding preservation");
+        }
+
         {
             resource_storage storage;storage.init(device.Get());storage.reset();
             for(unsigned n=0;n<32;++n)

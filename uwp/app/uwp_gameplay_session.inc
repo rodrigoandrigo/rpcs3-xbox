@@ -1,5 +1,7 @@
 #include "uwp_pso_library_check.inc"
 #include "uwp_menu_regression.inc"
+#include "uwp_vm_pin_check.inc"
+#include "uwp_surface_batch_check.inc"
 // Included only in the standalone diagnostic build, inside the shell namespace.
 HANDLE diagnostic_crash_file = INVALID_HANDLE_VALUE;
 LPTOP_LEVEL_EXCEPTION_FILTER diagnostic_previous_filter = nullptr;
@@ -101,6 +103,18 @@ DWORD diagnostic_gameplay_session()
     // The core first services recoverable lazy shared-memory faults. Record
     // native faults only after it declines them, not as first-chance crashes.
     AddVectoredExceptionHandler(0, diagnostic_native_fault);
+    if(fs::is_file(g_local_dir+"surface_batch_check"))
+    {
+        const DWORD result=diagnostic_surface_batch_check();
+        fs::write_file(g_local_dir+"session.done",fs::rewrite,std::string("COMPLETED\n"));
+        std::fflush(nullptr);logs::listener::sync_all();ExitProcess(result);
+    }
+    if(fs::is_file(g_local_dir+"vm_pin_check"))
+    {
+        const DWORD result=diagnostic_vm_pin_check();
+        fs::write_file(g_local_dir+"session.done",fs::rewrite,std::string("COMPLETED\n"));
+        std::fflush(nullptr);logs::listener::sync_all();ExitProcess(result);
+    }
     if (fs::is_file(g_local_dir+"pso_library_check"))
     {
         for(unsigned n=0;n<32;++n)

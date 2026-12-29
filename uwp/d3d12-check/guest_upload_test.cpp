@@ -336,7 +336,9 @@ int main()
 				guest_surface_source source{guest, width, height, stride, samples, transfer_codec(mode), !stencil.empty()};
 				f.begin();
 				auto old = restore_surface(f.device.Get(), f.cmd.Get(), a.Get(), format, pixels, largeStencil);
+				const auto uploaded_before = transfer_cpu_upload_bytes.load();
 				auto gpu = restore_surface(f.device.Get(), f.cmd.Get(), b.Get(), format, {}, {}, nullptr, &source);
+				need(transfer_cpu_upload_bytes.load() - uploaded_before == guest.size(), "Surface input copied more than once");
 				// Expansion owners below live through each fenced download.
 				auto read = [&](ID3D12Resource* image, UINT plane)
 				{
@@ -460,7 +462,9 @@ int main()
 				                                                                                         zeta_restore_planes::all;
 				guest_surface_source source{raw, 7, 5, inputWord, 1, transfer_codec(mode), hasStencil};
 				auto old = restore_raw_zeta(f.device.Get(), f.cmd.Get(), a.Get(), plan, selected == 2 ? std::span<const std::byte>{} : pixels, selected == 1 ? std::span<const std::byte>{} : stencil, selection);
+				const auto planar_uploaded_before = transfer_cpu_upload_bytes.load();
 				auto gpu = restore_raw_zeta(f.device.Get(), f.cmd.Get(), b.Get(), plan, {}, {}, selection, nullptr, &source);
+				need(transfer_cpu_upload_bytes.load() - planar_uploaded_before == raw.size(), "Planar input copied more than once");
 				auto first = download_plane(f.device.Get(), f.queue.Get(), f.cmd.Get(), a.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, 0);
 				f.begin();
 				auto second = download_plane(f.device.Get(), f.queue.Get(), f.cmd.Get(), b.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, 0);

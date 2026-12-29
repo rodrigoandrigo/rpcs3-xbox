@@ -20,6 +20,10 @@
 #include "uwp_storage_paths.h"
 #include "uwp_compile_screen.h"
 #include "Emu/RSX/D3D12/D3D12MemoryHelpers.h"
+#include "Emu/RSX/D3D12/D3D12MemoryBlit.h"
+#include "Emu/RSX/D3D12/D3D12TileTransfer.h"
+#include "Emu/RSX/D3D12/D3D12ResidentTransfer.h"
+#include "../d3d12-check/deferred_blit_probe.h"
 #include "Emu/RSX/D3D12/D3D12TextureUpload.h"
 #include "Emu/RSX/D3D12/D3D12SamplerBank.h"
 #include "Emu/RSX/D3D12/D3D12FeedbackCache.h"
@@ -37,6 +41,11 @@
 #ifdef RPCS3_UWP_GAMEPLAY_TEST
 // Compile the offscreen session in this translation unit to reuse the UWP host callbacks.
 #include "uwp_firmware.h"
+#include "Emu/Memory/vm_locking.h"
+#include "Emu/RSX/D3D12/D3D12SurfaceReadbackBatch.h"
+#include "Emu/RSX/D3D12/D3D12CommonSurface.h"
+#include "Emu/RSX/NV47/FW/context.h"
+namespace vm { extern atomic_t<u64, 128> g_range_lock_set[64]; }
 #include "Crypto/unpkg.h"
 #include "Loader/PSF.h"
 #include <psapi.h>

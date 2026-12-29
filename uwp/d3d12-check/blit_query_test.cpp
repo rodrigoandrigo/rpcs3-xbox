@@ -8,6 +8,8 @@
 #include "Emu/RSX/D3D12/d3dx12.h"
 #include <d3d12sdklayers.h>
 #include <cstdio>
+#include "pipeline_semantics_gpu.h"
+#include "Emu/RSX/D3D12/D3D12SurfaceReadbackBatch.h"
 using Microsoft::WRL::ComPtr;
 using namespace d3d12;
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -17,6 +19,33 @@ int main(int argc,char** argv)
  {
     ComPtr<ID3D12Debug> debug;readback_check(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));debug->EnableDebugLayer();
     auto [device,queue]=create_uwp_device();ComPtr<ID3D12InfoQueue> validation;readback_check(device.As(&validation));
+    // Capabilities are immutable per device, including negative feature bits.
+    format_contract::cache_for(nullptr);
+    for(auto format:{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R24G8_TYPELESS,DXGI_FORMAT_R8G8_B8G8_UNORM})
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT raw{format};
+        const auto hr=device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&raw,sizeof(raw));
+        const auto a=format_contract::query(device.Get(),format),b=format_contract::query(device.Get(),format);
+        require(a.status==hr && b.status==hr && a.support1==b.support1 && a.support2==b.support2,"Format capability cache changed result");
+        if(SUCCEEDED(hr))require(a.support1==UINT(raw.Support1)&&a.support2==UINT(raw.Support2),"Cached capabilities differ from driver");
+    }
+    const auto hits=format_contract::feature_cache_hits;
+    for(unsigned samples:{1,2,4,8})
+    {
+        const auto a=format_contract::query_samples(device.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,samples);
+        const auto b=format_contract::query_samples(device.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,samples);
+        require(a.quality_levels==b.quality_levels && SUCCEEDED(a.status)==SUCCEEDED(b.status),"Sample cache changed support");
+    }
+    auto geometry=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R24G8_TYPELESS,37,19,3,2);
+    require(format_contract::subresource_count(device.Get(),geometry)==12,"Cached planes lost mip/array geometry");
+    geometry.MipLevels=1;geometry.DepthOrArraySize=1;
+    require(format_contract::subresource_count(device.Get(),geometry)==2,"Plane cache reused complete resource count");
+    require(format_contract::feature_cache_hits>=hits+5,"Capabilities were queried repeatedly");
+    const auto queries_before_reset=format_contract::feature_queries;
+    format_contract::cache_for(nullptr);
+    (void)format_contract::query(device.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
+    require(format_contract::feature_queries==queries_before_reset+1,"Old device cache survived reset");
+    std::puts("FORMAT_FEATURE_CACHE_PASS: driver equivalence, sample counts, plane/mip/array geometry, identity reset");
     struct recorder {ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> commands;};
     const auto make_commands=[&]{recorder r;readback_check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&r.allocator)));readback_check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,r.allocator.Get(),nullptr,IID_PPV_ARGS(&r.commands)));return r;};
     const auto texture=[&](DXGI_FORMAT format,UINT w,UINT h){ComPtr<ID3D12Resource> r;auto d=CD3DX12_RESOURCE_DESC::Tex2D(format,w,h,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);readback_check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&r)));return r;};
@@ -159,6 +188,8 @@ int main(int argc,char** argv)
     require(!batch_resolves || query_stats.resolve_calls<128,"Dense query resolves were not grouped at submission boundaries");
     std::printf("QUERY_LIFETIME_PASS: maps=%llu pages=%zu retirement_visits=%llu submission_visits=%llu resolves=%llu auxiliary_submissions=%llu mode=%s, reverse submissions and retained visible result, sparse reports add no submissions\n",
         query_stats.result_maps,query_stats.pages,query_stats.retirement_visits,query_stats.submission_visits,query_stats.resolve_calls,query_stats.auxiliary_submissions,batch_resolves?"adaptive":"immediate");
+    const auto workspace_reuses=readback_workspace_reuses;
+    readback_payload retained_mapping;size_t mapped_checks=0;
     for(unsigned iteration=0;iteration<3;++iteration)
     {
         auto a=texture(DXGI_FORMAT_R8G8B8A8_UNORM,37,19),b=texture(DXGI_FORMAT_B8G8R8A8_UNORM,17,11);
@@ -168,25 +199,50 @@ int main(int argc,char** argv)
         auto first=rtvs->GetCPUDescriptorHandleForHeapStart();auto second=first;
         second.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         device->CreateRenderTargetView(a.Get(),nullptr,first);device->CreateRenderTargetView(b.Get(),nullptr,second);
-        const float ca[]{1,0,0,1},cb[]{0,1,0,1};
+        const float ca[]{float(iteration==0),float(iteration==1),float(iteration==2),1},cb[]{0,1,0,1};
         batch.commands->ClearRenderTargetView(first,ca,0,nullptr);batch.commands->ClearRenderTargetView(second,cb,0,nullptr);
         const transfer_transform transform{37,19,1,transfer_codec::swap32};
+        ComPtr<ID3D12Resource> shared_staging;
+        const auto staging_desc=CD3DX12_RESOURCE_DESC::Buffer(65536);
+        const CD3DX12_HEAP_PROPERTIES staging_heap(D3D12_HEAP_TYPE_READBACK);
+        readback_check(device->CreateCommittedResource(&staging_heap,D3D12_HEAP_FLAG_NONE,&staging_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&shared_staging)));
         std::array<readback_request,2> pending{
-            record_download_plane(device.Get(),batch.commands.Get(),a.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0,nullptr,nullptr,&transform),
-            record_download_plane(device.Get(),batch.commands.Get(),b.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0)};
+            record_download_plane(device.Get(),batch.commands.Get(),a.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0,shared_staging.Get(),nullptr,&transform,1024),
+            record_download_plane(device.Get(),batch.commands.Get(),b.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0,shared_staging.Get(),nullptr,nullptr,8192)};
+        require(pending[0].staging==shared_staging && pending[1].staging==shared_staging,"Disjoint staging heap was not borrowed");
         bool early=false;try{collect_download_plane(pending[0]);}catch(const std::logic_error&){early=true;}
         require(early,"Readback exposed unfinished GPU bytes");
+        early=false;try{readback_payload::collect(pending[0]);}catch(const std::logic_error&){early=true;}
+        require(early,"Mapped readback exposed unfinished bytes");
         const auto submissions=readback_submissions;
         complete_download_planes(device.Get(),queue.Get(),batch.commands.Get(),pending);
         require(readback_submissions==submissions+1,"Readback batch submitted per plane");
         const auto actual_a=collect_download_plane(pending[0]),actual_b=collect_download_plane(pending[1]);
         require(actual_a.bytes.size()==37*19*4 && actual_b.bytes.size()==17*11*4,"Batched readback dimensions changed");
+        surface_readback_batch packets;
+        packets.planes.assign(pending.begin(),pending.end());packets.packets={{0,1,false},{1,1,false}};packets.next_offset=16384;
+        auto mapped=map_surface_readbacks(packets);
+        require(mapped.size()==2 && mapped[0].mapped() && !mapped[1].mapped(),"Dense mapping/pitched fallback not selected");
+        require(packets.planes.empty() && packets.next_offset==16384,"Live mapped ranges were recycled");
+        require(mapped[0].size()==actual_a.bytes.size() && mapped[1].size()==actual_b.bytes.size(),"Mapped dimensions changed");
+        require(!std::memcmp(mapped[0].data(),actual_a.bytes.data(),actual_a.bytes.size()) &&
+            !std::memcmp(mapped[1].data(),actual_b.bytes.data(),actual_b.bytes.size()),"Mapped bytes differ from owning collection");
+        mapped_checks+=mapped[0].size()+mapped[1].size();
+        retained_mapping=std::move(mapped[0]);
+
         for(size_t i=0;i<actual_a.bytes.size();i+=4)
-            require(actual_a.bytes[i]==std::byte{255} && actual_a.bytes[i+1]==std::byte{0} && actual_a.bytes[i+2]==std::byte{0} && actual_a.bytes[i+3]==std::byte{255},"Batched transformed plane changed");
+            require(actual_a.bytes[i]==std::byte{255} && actual_a.bytes[i+1]==std::byte(iteration==2?255:0) && actual_a.bytes[i+2]==std::byte(iteration==1?255:0) && actual_a.bytes[i+3]==std::byte(iteration==0?255:0),"Batched transformed plane changed");
         for(size_t i=0;i<actual_b.bytes.size();i+=4)
             require(actual_b.bytes[i]==std::byte{0} && actual_b.bytes[i+1]==std::byte{255} && actual_b.bytes[i+2]==std::byte{0} && actual_b.bytes[i+3]==std::byte{255},"Batched native plane changed");
     }
-    std::puts("READBACK_BATCH_PASS: paired transformed/native planes; one submission per pair; early-read rejection; three fence generations");
+    require(retained_mapping.mapped() && retained_mapping.size()==37*19*4 && retained_mapping[0]==std::byte{255},"Mapping lost resource after packet destruction");
+    std::printf("MAPPED_READBACK_GPU_PASS byte_comparisons=%zu early_read_rejected=1 pitched_fallback=1 offsets_retained=1 move_lifetime=1\n",mapped_checks);
+    require(readback_workspace_reuses>=workspace_reuses+4,"Completed compute workspace was not reused");
+    UINT64 cached_workspace_bytes=0;for(const auto& work:readback_workspace_pool)cached_workspace_bytes+=readback_workspace_bytes(*work);
+    require(cached_workspace_bytes<=readback_workspace_budget,"Readback workspace cache exceeded budget");
+    std::puts("READBACK_BATCH_PASS: disjoint shared staging offsets; changing transformed pixels; fenced compute reuse; one submission per pair; early-read rejection; three fence generations");
+    pipeline_semantics_gpu_check(device.Get(),queue.Get());
     unsigned errors=0;
     for(UINT64 i=0;i<validation->GetNumStoredMessages();++i){SIZE_T size=0;validation->GetMessage(i,nullptr,&size);std::vector<char> data(size);auto* m=reinterpret_cast<D3D12_MESSAGE*>(data.data());validation->GetMessage(i,m,&size);if(m->Severity<=D3D12_MESSAGE_SEVERITY_ERROR){++errors;std::fprintf(stderr,"SDK: %s\n",m->pDescription);}}
     require(errors==0,"D3D12 debug layer rejected blit/query commands");

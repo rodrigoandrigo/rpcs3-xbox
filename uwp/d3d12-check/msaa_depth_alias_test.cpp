@@ -52,6 +52,8 @@ int main()
    }
    std::shared_ptr<d3d12::aliased_image> previous;
    ComPtr<ID3D12PipelineState> previous_restore, previous_expand;
+   ID3D12Resource* previous_readback_image=nullptr;
+   ID3D12Resource* previous_exact_image=nullptr;
    for(UINT iteration=0;iteration<3;++iteration)
    {
     d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
@@ -83,10 +85,20 @@ int main()
     d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
     auto restored=d3d12::restore_surface(device.Get(),commands.Get(),source.Get(),format,
         std::as_bytes(std::span(guest_depth)),guest_stencil,&sample_cache);
-    auto expanded=d3d12::expand_samples(device.Get(),commands.Get(),source.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,true,0,&sample_cache);
+    auto expanded=d3d12::expand_samples(device.Get(),commands.Get(),source.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,true,0,&sample_cache,d3d12::sample_pattern::center,false,false,true);
+    if(previous_readback_image && previous_readback_image!=expanded->image.Get())throw std::runtime_error("Completed MSAA readback allocation was not reused");
+    previous_readback_image=expanded->image.Get();
+    std::shared_ptr<d3d12::expanded_samples> in_flight;
+    if(iteration==0)
+    {
+     in_flight=d3d12::expand_samples(device.Get(),commands.Get(),source.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,true,0,&sample_cache,d3d12::sample_pattern::center,false,false,true);
+     if(in_flight->image==expanded->image)throw std::runtime_error("Unfenced MSAA scratch was reused");
+    }
     if(previous_restore&&previous_restore!=restored->pipeline)throw std::runtime_error("Surface restore PSO was recompiled");
     if(previous_expand&&previous_expand!=expanded->pipeline)throw std::runtime_error("Surface expand PSO was recompiled");
     const auto depth_bytes=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),expanded->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,0,{},iteration==2?tiny_staging.Get():staging.Get());
+    expanded->readback_retired=true;
+    if(in_flight)in_flight->readback_retired=true;
     if(iteration!=2)
     {
      const D3D12_RANGE range{0,4},no_write{0,0};void* mapped=nullptr;
@@ -99,6 +111,31 @@ int main()
     {
      float actual;std::memcpy(&actual,depth_bytes.bytes.data()+pixel*4,4);
      if(std::abs(actual-guest_depth[pixel])>1.f/16777215.f)throw std::runtime_error("Restored sample depth changed");
+    }
+    // Exercise the exact readback modes used by native D24 and float Z24
+    // preservation, including their distinct cached image states/keys.
+    d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
+    auto exact=d3d12::expand_samples(device.Get(),commands.Get(),source.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,true,0,&sample_cache,d3d12::sample_pattern::center,floating,!floating,true);
+    if(previous_exact_image && previous_exact_image!=exact->image.Get())throw std::runtime_error("Exact MSAA readback allocation was not reused");
+    previous_exact_image=exact->image.Get();
+    std::shared_ptr<d3d12::aliased_image> exact_alias;
+    if(!floating)exact_alias=d3d12::make_format_alias(device.Get(),commands.Get(),exact->image.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,d3d12::format_alias::depth24_to_rgba8,cache);
+    const auto exact_bytes=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),floating?exact->image.Get():exact_alias->image.Get(),D3D12_RESOURCE_STATE_GENERIC_READ,0);
+    exact->readback_retired=true;
+    for(size_t pixel=0;pixel<guest_depth.size();++pixel)
+    {
+     if(floating)
+     {
+      UINT actual;std::memcpy(&actual,exact_bytes.bytes.data()+pixel*4,4);
+      if(actual!=std::bit_cast<UINT>(guest_depth[pixel]))throw std::runtime_error("Reused D32 expansion changed exact bits");
+     }
+     else
+     {
+      const UINT packed=UINT(std::llround(double(guest_depth[pixel])*16777215.));
+      if(std::to_integer<UINT>(exact_bytes.bytes[pixel*4])!=((packed>>8)&255) ||
+         std::to_integer<UINT>(exact_bytes.bytes[pixel*4+1])!=(packed&255) ||
+         std::to_integer<UINT>(exact_bytes.bytes[pixel*4+3])!=((packed>>16)&255))throw std::runtime_error("Reused native D24 expansion changed exact bits");
+     }
     }
     d3d12::alias_check(allocator->Reset());d3d12::alias_check(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
     auto roundtrip=d3d12::make_msaa_depth_alias(device.Get(),commands.Get(),source.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,cache,d3d12::sample_pattern::center,converted);

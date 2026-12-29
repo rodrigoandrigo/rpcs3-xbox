@@ -8,6 +8,7 @@
 #include "Emu/RSX/D3D12/D3D12TextureRemap.h"
 #include "Emu/RSX/D3D12/D3D12Packing.h"
 #include "Emu/RSX/D3D12/D3D12ByteOrder.h"
+#include "Emu/RSX/D3D12/D3D12TransferCompute.h"
 #include "Emu/RSX/D3D12/D3D12SamplerLod.h"
 #include "Emu/RSX/D3D12/D3D12DisplayTransfer.h"
 #include "Emu/RSX/D3D12/D3D12SamplerBank.h"
@@ -138,7 +139,7 @@ uint4 ps_pack():SV_Target0 {
   ComPtr<ID3D12Resource> source;winrt::check_hresult(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&source_desc,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&source)));
   auto source_view=view;source_view.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   device->CreateRenderTargetView(source.Get(),nullptr,source_view);
-  D3D12_DESCRIPTOR_HEAP_DESC srv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  D3D12_DESCRIPTOR_HEAP_DESC srv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,65536,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   ComPtr<ID3D12DescriptorHeap> srv_heap;winrt::check_hresult(device->CreateDescriptorHeap(&srv_hd,IID_PPV_ARGS(&srv_heap)));
   auto mip_view=source_view;mip_view.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   D3D12_RENDER_TARGET_VIEW_DESC mip_rtv{};mip_rtv.Format=desc.Format;mip_rtv.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2D;mip_rtv.Texture2D.MipSlice=1;
@@ -149,13 +150,28 @@ uint4 ps_pack():SV_Target0 {
   ComPtr<ID3D12DescriptorHeap> cached_views,cached_samplers;winrt::check_hresult(device->CreateDescriptorHeap(&cache_desc,IID_PPV_ARGS(&cached_views)));
   cache_desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;winrt::check_hresult(device->CreateDescriptorHeap(&cache_desc,IID_PPV_ARGS(&cached_samplers)));
   d3d12::cpu_descriptor_cache descriptor_cache;descriptor_cache.init(cached_views.Get(),cached_samplers.Get(),0);
+  const bool bank_test=argc>1&&std::string(argv[1])=="--descriptor-bank";
+  UINT last_mapping=UINT_MAX;size_t next_view=0;unsigned bank_resets=0;
+  ComPtr<ID3D12DescriptorHeap> staging_view;D3D12_DESCRIPTOR_HEAP_DESC staging_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1};
+  winrt::check_hresult(device->CreateDescriptorHeap(&staging_desc,IID_PPV_ARGS(&staging_view)));
   struct input {float color[4];UINT control,mode,remap,unused;};unsigned cases=0;
   auto check=[&](input data,UINT mapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING){
    winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
    if(!cases){const float original[]{.1f,.5f,.75f,1.f};commands->ClearRenderTargetView(source_view,original,0,nullptr);const float other[]{.8f,.2f,.3f,1.f};commands->ClearRenderTargetView(mip_view,other,0,nullptr);
     auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);commands->ResourceBarrier(1,&barrier);}
    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=desc.Format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Texture2D.MipLevels=2;srv.Shader4ComponentMapping=mapping;
-   descriptor_cache.write_view(device.Get(),source.Get(),srv,srv_heap->GetCPUDescriptorHandleForHeapStart());
+   auto selected_view=srv_heap->GetGPUDescriptorHandleForHeapStart();
+   if(bank_test){
+    if(cases%71==0){d3d12::reset_texture_bank(srv_heap.Get());++bank_resets;}
+    if(mapping!=last_mapping){++d3d12::texture_epoch();last_mapping=mapping;}
+    auto selected=d3d12::select_texture_bank(srv_heap.Get(),next_view);
+    if(selected.copy){descriptor_cache.write_view(device.Get(),source.Get(),srv,staging_view->GetCPUDescriptorHandleForHeapStart());
+     auto destination=srv_heap->GetCPUDescriptorHandleForHeapStart();destination.ptr+=selected.offset*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     device->CopyDescriptorsSimple(1,destination,staging_view->GetCPUDescriptorHandleForHeapStart(),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     d3d12::commit_texture_bank(srv_heap.Get(),selected.offset);next_view+=20;
+    }
+    selected_view.ptr+=selected.offset*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+   }else descriptor_cache.write_view(device.Get(),source.Get(),srv,srv_heap->GetCPUDescriptorHandleForHeapStart());
    D3D12_SAMPLER_DESC sampler{};sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;sampler.MaxAnisotropy=1;sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
    if(data.unused>>8){sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_LINEAR;sampler.MaxAnisotropy=data.unused>>8;d3d12::configure_sampler_anisotropy(sampler);
     if(sampler.Filter!=D3D12_FILTER_ANISOTROPIC||sampler.MaxAnisotropy!=(std::min)(data.unused>>8,16u))throw std::runtime_error("Anisotropic filter not selected");}
@@ -170,7 +186,7 @@ uint4 ps_pack():SV_Target0 {
    ID3D12DescriptorHeap* descriptors[]{srv_heap.Get(),sampler_heap.Get()};commands->SetDescriptorHeaps(2,descriptors);
    const float clear[]{-.25f,-.25f,-.25f,-.25f};commands->ClearRenderTargetView(view,clear,0,nullptr);
    commands->SetGraphicsRootSignature(root.Get());commands->SetGraphicsRoot32BitConstants(0,8,&data,0);commands->SetPipelineState(pipeline.Get());
-   commands->SetGraphicsRootDescriptorTable(1,srv_heap->GetGPUDescriptorHandleForHeapStart());commands->SetGraphicsRootDescriptorTable(2,sampler_heap->GetGPUDescriptorHandleForHeapStart());
+   commands->SetGraphicsRootDescriptorTable(1,selected_view);commands->SetGraphicsRootDescriptorTable(2,sampler_heap->GetGPUDescriptorHandleForHeapStart());
    const D3D12_VIEWPORT viewport{0,0,3,2,0,1};const D3D12_RECT scissor{0,0,3,2};commands->RSSetViewports(1,&viewport);commands->RSSetScissorRects(1,&scissor);
    commands->OMSetRenderTargets(1,&view,FALSE,nullptr);commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);commands->DrawInstanced(3,1,0,0);
    const auto result=d3d12::download_plane(device.Get(),queue.Get(),commands.Get(),image.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,0);
@@ -225,6 +241,9 @@ uint4 ps_pack():SV_Target0 {
   std::printf("D3D12_ANISOTROPY_PASS gpu_cases=5\n");
   if(descriptor_cache.view_hits<100||descriptor_cache.sampler_hits<100)throw std::runtime_error("Descriptor reuse did not occur");
   std::printf("D3D12_DESCRIPTOR_CACHE_PASS views=%llu samplers=%llu\n",descriptor_cache.view_hits,descriptor_cache.sampler_hits);
+  if(bank_test){if(!d3d12::texture_bank_reuses||!bank_resets)throw std::runtime_error("Descriptor bank did not reuse/reset");
+   std::printf("TEXTURE_BANK_GPU_PASS copies=%llu reuses=%llu generation_resets=%u shader_pixels=verified\n",d3d12::texture_bank_copies,d3d12::texture_bank_reuses,bank_resets);}
+
   ComPtr<ID3DBlob> packed_ps;compile("ps_pack","ps_5_0",packed_ps);
   pd.PS={packed_ps->GetBufferPointer(),packed_ps->GetBufferSize()};pd.RTVFormats[0]=DXGI_FORMAT_R32G32B32A32_UINT;
   ComPtr<ID3D12PipelineState> packed_pipeline;winrt::check_hresult(device->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&packed_pipeline)));
@@ -289,17 +308,18 @@ uint4 ps_pack():SV_Target0 {
   std::printf("D3D12_SHARED_SHADER_MATH_PASS cases=80\n");
   std::printf("D3D12_PACKING_PASS cases=%u\n",packing_only_cases);
   // Endian conversion uses the same immutable upload ring contract as textures.
-  d3d12::alias_pipelines aliases;ComPtr<ID3D12Resource> scratch;
-  std::vector<ComPtr<ID3D12Resource>> retained;
+  ComPtr<ID3D12Resource> scratch;
+  std::vector<std::shared_ptr<d3d12::gpu_transfer>> retained;
   auto raw_desc=CD3DX12_RESOURCE_DESC::Buffer(1024);CD3DX12_HEAP_PROPERTIES upload_heap(D3D12_HEAP_TYPE_UPLOAD);
   ComPtr<ID3D12Resource> raw;winrt::check_hresult(device->CreateCommittedResource(&upload_heap,D3D12_HEAP_FLAG_NONE,&raw_desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&raw)));
-  UINT* mapped=nullptr;D3D12_RANGE none{0,0};winrt::check_hresult(raw->Map(0,&none,reinterpret_cast<void**>(&mapped)));
-  std::array<UINT,256> pattern{};for(UINT i=0;i<256;++i)mapped[i]=pattern[i]=0x12345678u+i*0x01234567u;raw->Unmap(0,nullptr);
+  std::array<UINT,256> pattern{};for(UINT i=0;i<256;++i)pattern[i]=0x12345678u+i*0x01234567u;
   const auto converted_desc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_UINT,2,2,1,1);
   for(UINT element:{2u,4u}){
    ComPtr<ID3D12Resource> converted;winrt::check_hresult(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&converted_desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&converted)));
    winrt::check_hresult(allocator->Reset());winrt::check_hresult(commands->Reset(allocator.Get(),nullptr));d3d12::barriers::reset(commands.Get());
-   d3d12::swap_texture_upload(device.Get(),commands.Get(),raw.Get(),0,element==2?512:1024,element,scratch,aliases,[&](auto old){retained.push_back(std::move(old));});
+   const d3d12::guest_surface_source payload{std::as_bytes(std::span(pattern)),64,element==2?2u:4u,4,1,element==2?d3d12::transfer_codec::swap16:d3d12::transfer_codec::swap32};
+   auto work=d3d12::prepare_gpu_upload(device.Get(),payload,payload.codec,64,payload.height,4,256,raw.Get(),0,scratch.Get());
+   retained.push_back(work);scratch=work->output;d3d12::record_gpu_transfer(commands.Get(),*work);
    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{0,{converted_desc.Format,2,2,1,256}};
    const auto target=CD3DX12_TEXTURE_COPY_LOCATION(converted.Get(),0);const auto source=CD3DX12_TEXTURE_COPY_LOCATION(scratch.Get(),footprint);
    commands->CopyTextureRegion(&target,0,0,0,&source,nullptr);
@@ -309,7 +329,7 @@ uint4 ps_pack():SV_Target0 {
     const UINT expected=element==2?((v&0x00ff00ffu)<<8)|((v&0xff00ff00u)>>8):_byteswap_ulong(v);
     UINT actual;std::memcpy(&actual,result.bytes.data()+(y*8+x)*4,4);if(actual!=expected)throw std::runtime_error("GPU upload byte conversion mismatch");}
   }
-  if(retained.size()!=1)throw std::runtime_error("Upload scratch growth did not retain old allocation");
+  if(retained.size()!=2||retained[0]->output==retained[1]->output)throw std::runtime_error("Upload scratch growth did not retain old allocation");
   std::printf("D3D12_UPLOAD_COMPUTE_PASS cases=2 growth_retained=1\n");
 
   ComPtr<ID3D12InfoQueue> messages;if(SUCCEEDED(device.As(&messages))){
